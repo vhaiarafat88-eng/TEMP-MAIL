@@ -1,0 +1,6 @@
+{
+  "name": "TempMail OTP",
+  "description": "Real-time temporary email inbox with automatic OTP code extraction.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

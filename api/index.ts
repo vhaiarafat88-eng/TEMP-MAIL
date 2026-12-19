@@ -1,0 +1,637 @@
+import express from 'express';
+import type { NextFunction, Request, Response } from 'express';
+import crypto from 'node:crypto';
+
+// ==================== TEMPFASTMAIL CONFIG ====================
+const TEMPFASTMAIL_BASE = 'https://tempfastmail.com/api';
+const TEMPFASTMAIL_HEADERS: Record<string, string> = {
+  'User-Agent':
+    'Mozilla/5.0 (Linux; Android 12; itel S665L Build/SP1A.210812.016) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.8103.50 Mobile Safari/537.36',
+  Accept: 'application/json, text/plain, */*',
+  Origin: 'https://tempfastmail.com',
+  Referer: 'https://tempfastmail.com/',
+  'Accept-Language': 'en-US,en;q=0.9',
+};
+
+// ==================== TEMPMAIL.PLUS CONFIG ====================
+const TEMPMAIL_PLUS_BASE = 'https://tempmail.plus/api';
+const TEMPMAIL_PLUS_DOMAINS = new Set([
+  'mailto.plus',
+  'fexpost.com',
+  'fexbox.org',
+  'mailbox.in.ua',
+  'rover.info',
+  'fex.in',
+  'fextemp.com',
+  'merepost.com',
+]);
+
+// ==================== PRIYOMAIL CONFIG ====================
+const PRIYO_BASE = 'https://priyo.email';
+const PRIYO_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
+
+interface PriyoSession {
+  cookies: Map<string, string>;
+  csrf: string;
+  snapshots: {
+    random: string;
+    change: string;
+    inbox: string;
+  };
+  email: string;
+  updatedAt: number;
+}
+
+const priyoSessions = new Map<string, PriyoSession>();
+
+function pruneStalePriyoSessions() {
+  const cutoff = Date.now() - 2 * 60 * 60 * 1000;
+  for (const [id, session] of priyoSessions.entries()) {
+    if (session.updatedAt < cutoff) {
+      priyoSessions.delete(id);
+    }
+  }
+}
+
+const ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
+const EMAIL_PATTERN = /^[a-zA-Z0-9._+-]{1,64}@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,20}$/;
+const USERNAME_PATTERN = /^[a-zA-Z0-9._-]{2,40}$/;
+const DOMAIN_PATTERN = /^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,20}$/;
+
+function isValidId(value: unknown): value is string {
+  return typeof value === 'string' && ID_PATTERN.test(value);
+}
+
+function isValidEmail(value: unknown): value is string {
+  return typeof value === 'string' && EMAIL_PATTERN.test(value);
+}
+
+async function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs = 15000) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      ...init,
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function mergeCookies(jar: Map<string, string>, headers: Headers) {
+  const rawCookies = typeof headers.getSetCookie === 'function' ? headers.getSetCookie() : [];
+  for (const entry of rawCookies) {
+    const firstPart = entry.split(';')[0];
+    const eqIdx = firstPart.indexOf('=');
+    if (eqIdx > 0) {
+      const name = firstPart.slice(0, eqIdx).trim();
+      const val = firstPart.slice(eqIdx + 1).trim();
+      if (name) {
+        jar.set(name, val);
+      }
+    }
+  }
+}
+
+function serializeCookies(jar: Map<string, string>): string {
+  return Array.from(jar.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ');
+}
+
+function decodeHtmlEntities(str: string): string {
+  return str
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, '&')
+    .replace(/&#039;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>');
+}
+
+async function loadPriyoHomepage(session: PriyoSession): Promise<boolean> {
+  const headers: Record<string, string> = {
+    'User-Agent': PRIYO_UA,
+    'Accept-Language': 'en-US,en;q=0.9',
+    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+  };
+  const cookieStr = serializeCookies(session.cookies);
+  if (cookieStr) {
+    headers.Cookie = cookieStr;
+  }
+
+  const res = await fetchWithTimeout(`${PRIYO_BASE}/`, { method: 'GET', headers });
+  mergeCookies(session.cookies, res.headers);
+  if (!res.ok) return false;
+
+  const html = await res.text();
+
+  const csrfMatch = html.match(/csrf=["']([^"']+)["']/);
+  if (csrfMatch?.[1]) {
+    session.csrf = csrfMatch[1];
+  }
+
+  const snapRegex = /wire:snapshot=["']([^"']+)["']/g;
+  let match: RegExpExecArray | null;
+  while ((match = snapRegex.exec(html)) !== null) {
+    const decoded = decodeHtmlEntities(match[1]);
+    try {
+      const parsed = JSON.parse(decoded) as {
+        memo?: { name?: string };
+        data?: { email?: string };
+      };
+      const name = parsed?.memo?.name || '';
+      if (name.includes('random-account')) {
+        session.snapshots.random = decoded;
+      } else if (name.includes('change-account')) {
+        session.snapshots.change = decoded;
+      } else if (name.includes('inbox-message')) {
+        session.snapshots.inbox = decoded;
+        if (parsed?.data?.email) {
+          session.email = parsed.data.email;
+        }
+      }
+    } catch {
+      // Skip malformed snapshot
+    }
+  }
+
+  session.updatedAt = Date.now();
+  return true;
+}
+
+async function priyoLivewirePost(
+  session: PriyoSession,
+  payload: unknown
+): Promise<{ components?: Array<{ snapshot?: string }> }> {
+  const headers: Record<string, string> = {
+    'User-Agent': PRIYO_UA,
+    'Accept-Language': 'en-US,en;q=0.9',
+    'Content-Type': 'application/json',
+    'x-livewire': '1',
+    Origin: PRIYO_BASE,
+    Referer: `${PRIYO_BASE}/`,
+  };
+  const cookieStr = serializeCookies(session.cookies);
+  if (cookieStr) {
+    headers.Cookie = cookieStr;
+  }
+
+  const res = await fetchWithTimeout(`${PRIYO_BASE}/livewire/update`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  mergeCookies(session.cookies, res.headers);
+  session.updatedAt = Date.now();
+
+  if (!res.ok) return {};
+  try {
+    return (await res.json()) as { components?: Array<{ snapshot?: string }> };
+  } catch {
+    return {};
+  }
+}
+
+function extractPriyoMessages(inboxSnapshot: string) {
+  const messages: Array<{
+    id: string;
+    subject: string;
+    sender: string;
+    text: string;
+    html: string;
+    created_at: string;
+  }> = [];
+
+  try {
+    const parsed = JSON.parse(inboxSnapshot) as {
+      data?: { messages?: unknown[] };
+    };
+    const raw = parsed?.data?.messages;
+    if (!Array.isArray(raw) || raw.length === 0) return messages;
+
+    const container = Array.isArray(raw[0]) ? raw[0] : raw;
+    for (const item of container) {
+      let obj: Record<string, unknown> | null = null;
+      if (Array.isArray(item) && item[0] && typeof item[0] === 'object') {
+        obj = item[0] as Record<string, unknown>;
+      } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+        obj = item as Record<string, unknown>;
+      }
+
+      if (obj && 'id' in obj) {
+        const senderName = String(obj.sender_name || '').trim();
+        const senderEmail = String(obj.sender_email || '').trim();
+        const sender =
+          senderName && senderEmail
+            ? `${senderName} <${senderEmail}>`
+            : senderEmail || senderName || 'Unknown Sender';
+        const content = String(obj.content || obj.body || '');
+        const isHtml = /<[a-z][\s\S]*>/i.test(content);
+
+        messages.push({
+          id: String(obj.id),
+          subject: String(obj.subject || 'No Subject'),
+          sender,
+          text: isHtml ? '' : content,
+          html: isHtml ? content : '',
+          created_at: String(obj.created_at || obj.datediff || ''),
+        });
+      }
+    }
+  } catch {
+    // Ignore parse error
+  }
+
+  return messages;
+}
+
+export function createApiApp() {
+  const app = express();
+  const jsonParser = express.json();
+
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (req.body !== undefined) {
+      next();
+      return;
+    }
+    jsonParser(req, res, next);
+  });
+
+  // ==================== 1. TEMPFASTMAIL ROUTES ====================
+  app.post('/api/email-box', async (_req: Request, res: Response) => {
+    try {
+      const upstream = await fetchWithTimeout(`${TEMPFASTMAIL_BASE}/email-box`, {
+        method: 'POST',
+        headers: TEMPFASTMAIL_HEADERS,
+      });
+
+      if (!upstream.ok) {
+        res.status(upstream.status).json({ error: 'Failed to create temporary inbox' });
+        return;
+      }
+
+      const data = (await upstream.json()) as { email?: string; uuid?: string };
+      if (!data.email || !data.uuid) {
+        res.status(502).json({ error: 'Invalid response from mail provider' });
+        return;
+      }
+
+      res.json({ email: data.email, uuid: data.uuid });
+    } catch {
+      res.status(502).json({ error: 'Unable to reach TempFastMail' });
+    }
+  });
+
+  app.get('/api/email-box/:boxUuid/emails', async (req: Request, res: Response) => {
+    const boxUuid = Array.isArray(req.params.boxUuid) ? req.params.boxUuid[0] : req.params.boxUuid;
+    if (!isValidId(boxUuid) || boxUuid.length < 8) {
+      res.status(400).json({ error: 'Invalid inbox ID' });
+      return;
+    }
+
+    try {
+      const upstream = await fetchWithTimeout(
+        `${TEMPFASTMAIL_BASE}/email-box/${encodeURIComponent(boxUuid)}/emails`,
+        { method: 'GET', headers: TEMPFASTMAIL_HEADERS }
+      );
+
+      if (!upstream.ok) {
+        res.status(upstream.status).json({ error: 'Failed to fetch messages' });
+        return;
+      }
+
+      const data = await upstream.json();
+      const list = Array.isArray(data)
+        ? data
+        : data?.emails || data?.messages || data?.data || [];
+
+      res.json({ emails: Array.isArray(list) ? list : [] });
+    } catch {
+      res.status(502).json({ error: 'Unable to fetch messages' });
+    }
+  });
+
+  app.get('/api/email-box/:boxUuid/email/:emailUuid', async (req: Request, res: Response) => {
+    const boxUuid = Array.isArray(req.params.boxUuid) ? req.params.boxUuid[0] : req.params.boxUuid;
+    const emailUuid = Array.isArray(req.params.emailUuid) ? req.params.emailUuid[0] : req.params.emailUuid;
+
+    if (!isValidId(boxUuid) || boxUuid.length < 8 || !isValidId(emailUuid)) {
+      res.status(400).json({ error: 'Invalid message ID' });
+      return;
+    }
+
+    try {
+      const upstream = await fetchWithTimeout(
+        `${TEMPFASTMAIL_BASE}/email-box/${encodeURIComponent(boxUuid)}/email/${encodeURIComponent(emailUuid)}`,
+        { method: 'GET', headers: TEMPFASTMAIL_HEADERS }
+      );
+
+      if (!upstream.ok) {
+        res.status(upstream.status).json({ error: 'Failed to fetch email detail' });
+        return;
+      }
+
+      const data = await upstream.json();
+      res.json(data);
+    } catch {
+      res.status(502).json({ error: 'Unable to fetch email detail' });
+    }
+  });
+
+  // ==================== 2. TEMPMAIL.PLUS ROUTES ====================
+  app.post('/api/tempmailplus/create', async (req: Request, res: Response) => {
+    const { username, domain } = (req.body || {}) as { username?: string; domain?: string };
+    const chosenDomain =
+      typeof domain === 'string' && TEMPMAIL_PLUS_DOMAINS.has(domain.trim().toLowerCase())
+        ? domain.trim().toLowerCase()
+        : 'mailto.plus';
+
+    const cleanUser =
+      typeof username === 'string' && USERNAME_PATTERN.test(username.trim())
+        ? username.trim().toLowerCase()
+        : `tm${crypto.randomBytes(4).toString('hex')}`;
+
+    const email = `${cleanUser}@${chosenDomain}`;
+    res.json({ email });
+  });
+
+  app.get('/api/tempmailplus/emails', async (req: Request, res: Response) => {
+    const email = typeof req.query.email === 'string' ? req.query.email.trim() : '';
+    if (!isValidEmail(email)) {
+      res.status(400).json({ error: 'Invalid email address' });
+      return;
+    }
+
+    try {
+      const upstream = await fetchWithTimeout(
+        `${TEMPMAIL_PLUS_BASE}/mails/?email=${encodeURIComponent(email)}&limit=20&epin=`,
+        {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+            Referer: 'https://tempmail.plus/en/',
+          },
+        }
+      );
+
+      if (!upstream.ok) {
+        res.status(upstream.status).json({ error: 'Failed to fetch TempMail.Plus inbox' });
+        return;
+      }
+
+      const data = (await upstream.json()) as {
+        result?: boolean;
+        mail_list?: Array<{
+          mail_id?: number | string;
+          from_mail?: string;
+          from_name?: string;
+          subject?: string;
+          time?: string;
+        }>;
+      };
+
+      const rawList = Array.isArray(data.mail_list) ? data.mail_list : [];
+      const emails = rawList.map((m) => {
+        const fromName = (m.from_name || '').trim();
+        const fromMail = (m.from_mail || '').trim();
+        const sender =
+          fromName && fromMail ? `${fromName} <${fromMail}>` : fromMail || fromName || 'Unknown Sender';
+        return {
+          id: String(m.mail_id ?? ''),
+          sender,
+          subject: m.subject || 'No Subject',
+          created_at: m.time || '',
+        };
+      });
+
+      res.json({ emails });
+    } catch {
+      res.status(502).json({ error: 'Unable to reach TempMail.Plus' });
+    }
+  });
+
+  app.get('/api/tempmailplus/email/:mailId', async (req: Request, res: Response) => {
+    const mailId = Array.isArray(req.params.mailId) ? req.params.mailId[0] : req.params.mailId;
+    const email = typeof req.query.email === 'string' ? req.query.email.trim() : '';
+
+    if (!isValidId(mailId) || !isValidEmail(email)) {
+      res.status(400).json({ error: 'Invalid request parameters' });
+      return;
+    }
+
+    try {
+      const upstream = await fetchWithTimeout(
+        `${TEMPMAIL_PLUS_BASE}/mails/${encodeURIComponent(mailId)}?email=${encodeURIComponent(email)}&epin=`,
+        {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+            Referer: 'https://tempmail.plus/en/',
+          },
+        }
+      );
+
+      if (!upstream.ok) {
+        res.status(upstream.status).json({ error: 'Failed to fetch email detail' });
+        return;
+      }
+
+      const data = (await upstream.json()) as {
+        from?: string;
+        from_mail?: string;
+        from_name?: string;
+        subject?: string;
+        text?: string;
+        html?: string;
+        date?: string;
+      };
+
+      const fromName = (data.from_name || '').trim();
+      const fromMail = (data.from_mail || data.from || '').trim();
+      const sender =
+        fromName && fromMail ? `${fromName} <${fromMail}>` : fromMail || fromName || 'Unknown Sender';
+
+      res.json({
+        id: mailId,
+        sender,
+        subject: data.subject || 'No Subject',
+        text: data.text || '',
+        html: data.html || '',
+        created_at: data.date || '',
+      });
+    } catch {
+      res.status(502).json({ error: 'Unable to fetch TempMail.Plus message' });
+    }
+  });
+
+  // ==================== 3. PRIYOMAIL ROUTES ====================
+  app.post('/api/priyo/random', async (_req: Request, res: Response) => {
+    pruneStalePriyoSessions();
+    try {
+      const session: PriyoSession = {
+        cookies: new Map(),
+        csrf: '',
+        snapshots: { random: '', change: '', inbox: '' },
+        email: '',
+        updatedAt: Date.now(),
+      };
+
+      const loaded = await loadPriyoHomepage(session);
+      if (!loaded || !session.snapshots.random) {
+        res.status(502).json({ error: 'Could not initialize Priyo Mail session' });
+        return;
+      }
+
+      await priyoLivewirePost(session, {
+        _token: session.csrf,
+        components: [
+          {
+            snapshot: session.snapshots.random,
+            updates: {},
+            calls: [{ method: 'random', params: [], metadata: {} }],
+          },
+        ],
+      });
+
+      await loadPriyoHomepage(session);
+      if (!session.email) {
+        res.status(502).json({ error: 'Priyo Mail did not return an email address' });
+        return;
+      }
+
+      const sessionId = crypto.randomUUID();
+      priyoSessions.set(sessionId, session);
+      res.json({ email: session.email, sessionId });
+    } catch {
+      res.status(502).json({ error: 'Unable to reach Priyo Mail' });
+    }
+  });
+
+  app.post('/api/priyo/custom', async (req: Request, res: Response) => {
+    pruneStalePriyoSessions();
+    const { username, domain } = (req.body || {}) as { username?: string; domain?: string };
+    const cleanUser = typeof username === 'string' ? username.trim().toLowerCase() : '';
+    const cleanDomain = typeof domain === 'string' ? domain.trim().toLowerCase() : '';
+
+    if (!USERNAME_PATTERN.test(cleanUser) || !DOMAIN_PATTERN.test(cleanDomain)) {
+      res.status(400).json({ error: 'Invalid username or domain' });
+      return;
+    }
+
+    try {
+      const session: PriyoSession = {
+        cookies: new Map(),
+        csrf: '',
+        snapshots: { random: '', change: '', inbox: '' },
+        email: '',
+        updatedAt: Date.now(),
+      };
+
+      const loaded = await loadPriyoHomepage(session);
+      if (!loaded || !session.snapshots.change) {
+        res.status(502).json({ error: 'Could not initialize Priyo Mail session' });
+        return;
+      }
+
+      await priyoLivewirePost(session, {
+        _token: session.csrf,
+        components: [
+          {
+            snapshot: session.snapshots.change,
+            updates: {
+              username: cleanUser,
+              domain: cleanDomain,
+            },
+            calls: [{ method: 'changeEmailAddress', params: [], metadata: {} }],
+          },
+        ],
+      });
+
+      await loadPriyoHomepage(session);
+      const email = session.email || `${cleanUser}@${cleanDomain}`;
+      session.email = email;
+
+      const sessionId = crypto.randomUUID();
+      priyoSessions.set(sessionId, session);
+      res.json({ email, sessionId });
+    } catch {
+      res.status(502).json({ error: 'Unable to reach Priyo Mail' });
+    }
+  });
+
+  app.get('/api/priyo/emails', async (req: Request, res: Response) => {
+    const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId.trim() : '';
+    const email = typeof req.query.email === 'string' ? req.query.email.trim() : '';
+
+    try {
+      let session = sessionId ? priyoSessions.get(sessionId) : undefined;
+
+      if (!session) {
+        if (!isValidEmail(email)) {
+          res.status(400).json({ error: 'Session expired or invalid email' });
+          return;
+        }
+        const [userPart, domainPart] = email.split('@');
+        session = {
+          cookies: new Map(),
+          csrf: '',
+          snapshots: { random: '', change: '', inbox: '' },
+          email,
+          updatedAt: Date.now(),
+        };
+        const loaded = await loadPriyoHomepage(session);
+        if (loaded && session.snapshots.change) {
+          await priyoLivewirePost(session, {
+            _token: session.csrf,
+            components: [
+              {
+                snapshot: session.snapshots.change,
+                updates: { username: userPart, domain: domainPart },
+                calls: [{ method: 'changeEmailAddress', params: [], metadata: {} }],
+              },
+            ],
+          });
+          await loadPriyoHomepage(session);
+          if (sessionId) {
+            priyoSessions.set(sessionId, session);
+          }
+        }
+      }
+
+      if (!session.snapshots.inbox) {
+        res.json({ emails: [] });
+        return;
+      }
+
+      const data = await priyoLivewirePost(session, {
+        _token: session.csrf,
+        components: [
+          {
+            snapshot: session.snapshots.inbox,
+            updates: {},
+            calls: [{ method: '__dispatch', params: ['fetchMessages', {}], metadata: {} }],
+          },
+        ],
+      });
+
+      const nextSnap = data?.components?.[0]?.snapshot;
+      if (nextSnap) {
+        session.snapshots.inbox = nextSnap;
+      }
+
+      const emails = extractPriyoMessages(session.snapshots.inbox);
+      res.json({ emails });
+    } catch {
+      res.status(502).json({ error: 'Unable to fetch Priyo Mail inbox' });
+    }
+  });
+
+  return app;
+}
+
+const app = createApiApp();
+export default app;
