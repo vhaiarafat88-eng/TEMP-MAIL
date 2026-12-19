@@ -1,0 +1,228 @@
+import { useState } from 'react';
+import { Check, Copy, X } from 'lucide-react';
+import { PRIYO_DOMAINS, TEMPMAIL_PLUS_DOMAINS } from '../utils/otp';
+
+interface ApiDocsModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+}
+
+const BASE_URL = 'https://temp-mail-9es6.vercel.app';
+
+export const FULL_API_DOCS_TEXT = `============================================================
+TEMPMAIL OTP API DOCUMENTATION
+Base URL: ${BASE_URL}
+============================================================
+
+1. TEMPFASTMAIL PROVIDER
+------------------------------------------------------------
+- Create Random Inbox:
+  POST ${BASE_URL}/api/email-box
+  Response: { "email": "user@domain", "uuid": "box-uuid" }
+
+- List Messages:
+  GET ${BASE_URL}/api/email-box/{uuid}/emails
+  Response: { "emails": [ { "uuid": "...", "sender": "...", "subject": "..." } ] }
+
+- Get Email Detail + OTP + Type:
+  GET ${BASE_URL}/api/email-box/{uuid}/email/{emailUuid}
+  Response:
+  {
+    "uuid": "...",
+    "sender": "security@account.meta.com",
+    "subject": "Confirm your email address for your new Meta account",
+    "text": "...",
+    "otp": "801142",
+    "otpLabel": "Meta Registration OTP"
+  }
+
+
+2. TEMPMAIL.PLUS PROVIDER
+------------------------------------------------------------
+- Available Domains:
+  ${TEMPMAIL_PLUS_DOMAINS.join(', ')}
+
+- Create Random or Custom Email:
+  POST ${BASE_URL}/api/tempmailplus/create
+  Body (optional): { "username": "myname", "domain": "mailto.plus" }
+  Response: { "email": "myname@mailto.plus" }
+
+- List Messages:
+  GET ${BASE_URL}/api/tempmailplus/emails?email=myname@mailto.plus
+  Response: { "emails": [ { "id": "123", "sender": "...", "subject": "...", "created_at": "..." } ] }
+
+- Get Email Detail + OTP + Type:
+  GET ${BASE_URL}/api/tempmailplus/email/{mailId}?email=myname@mailto.plus
+  Response:
+  {
+    "id": "123",
+    "sender": "notification@email.meta.com",
+    "subject": "Your password reset request",
+    "text": "...",
+    "html": "...",
+    "otp": "59670380",
+    "otpLabel": "Meta Reset OTP"
+  }
+
+
+3. PRIYOMAIL PROVIDER
+------------------------------------------------------------
+- Available Domains (${PRIYO_DOMAINS.length}):
+  ${PRIYO_DOMAINS.join(', ')}
+
+- Create Random Email:
+  POST ${BASE_URL}/api/priyo/random
+  Response: { "email": "user@priyomail.us", "sessionId": "session-uuid" }
+
+- Create Custom Email:
+  POST ${BASE_URL}/api/priyo/custom
+  Body: { "username": "myname", "domain": "priyomail.org" }
+  Response: { "email": "myname@priyomail.org", "sessionId": "session-uuid" }
+
+- Fetch Inbox + OTP + Type (all messages include otp & otpLabel):
+  GET ${BASE_URL}/api/priyo/emails?sessionId={sessionId}&email=myname@priyomail.org
+  Response:
+  {
+    "emails": [
+      {
+        "id": "1",
+        "sender": "security@account.meta.com",
+        "subject": "Confirm your email address for your new Meta account",
+        "text": "...",
+        "html": "...",
+        "created_at": "...",
+        "otp": "801142",
+        "otpLabel": "Meta Registration OTP"
+      }
+    ]
+  }
+
+
+4. OTP & TYPE DETECTION (otpLabel)
+------------------------------------------------------------
+All detail/inbox endpoints automatically extract "otp" (4-8 digits) and "otpLabel":
+- "Meta Registration OTP" -> Meta account creation / confirm email
+  (sender: security@account.meta.com | subject: Confirm your email address for your new Meta account)
+- "Meta Reset OTP" -> Meta password reset / forgot password
+  (sender: notification@email.meta.com | subject: Your password reset request / forgot)
+- "Meta OTP" -> Other Meta emails
+- "Facebook OTP" / "Facebook Reset OTP" -> Facebook emails
+- "Instagram OTP / Instagram Reset OTP" -> Instagram emails
+- "Google OTP" -> Google emails
+- "Registration OTP" / "Reset OTP" / "OTP Code" -> General services
+
+
+5. TELEGRAM BOT EXAMPLE (PYTHON)
+------------------------------------------------------------
+import time
+import requests
+
+BASE = "${BASE_URL}"
+
+def create_inbox(provider="tempfastmail"):
+    if provider == "tempfastmail":
+        return requests.post(f"{BASE}/api/email-box", timeout=15).json()
+    if provider == "tempmailplus":
+        return requests.post(f"{BASE}/api/tempmailplus/create", json={"domain": "mailto.plus"}, timeout=15).json()
+    return requests.post(f"{BASE}/api/priyo/random", timeout=15).json()
+
+def poll_otp(provider, box, timeout_sec=60):
+    end = time.time() + timeout_sec
+    while time.time() < end:
+        if provider == "tempfastmail":
+            mails = requests.get(f"{BASE}/api/email-box/{box['uuid']}/emails", timeout=15).json().get("emails", [])
+            for m in mails:
+                mid = m.get("uuid") or m.get("id")
+                detail = requests.get(f"{BASE}/api/email-box/{box['uuid']}/email/{mid}", timeout=15).json()
+                if detail.get("otp"):
+                    return detail["otp"], detail.get("otpLabel", "OTP Code")
+        elif provider == "tempmailplus":
+            mails = requests.get(f"{BASE}/api/tempmailplus/emails", params={"email": box["email"]}, timeout=15).json().get("emails", [])
+            for m in mails:
+                detail = requests.get(f"{BASE}/api/tempmailplus/email/{m['id']}", params={"email": box["email"]}, timeout=15).json()
+                if detail.get("otp"):
+                    return detail["otp"], detail.get("otpLabel", "OTP Code")
+        elif provider == "priyomail":
+            mails = requests.get(f"{BASE}/api/priyo/emails", params={"sessionId": box.get("sessionId", ""), "email": box["email"]}, timeout=15).json().get("emails", [])
+            for m in mails:
+                if m.get("otp"):
+                    return m["otp"], m.get("otpLabel", "OTP Code")
+        time.sleep(3)
+    return None, None
+
+# Example Usage:
+# box = create_inbox("tempfastmail")  # or "tempmailplus" / "priyomail"
+# print("Email:", box["email"])
+# otp, otp_type = poll_otp("tempfastmail", box)
+# print(f"{otp_type}: {otp}")  # e.g. Meta Registration OTP: 801142 | Meta Reset OTP: 59670380
+`;
+
+export default function ApiDocsModal({ isOpen, onClose }: ApiDocsModalProps) {
+  const [copiedAll, setCopiedAll] = useState(false);
+
+  if (!isOpen) return null;
+
+  const handleCopyAll = async () => {
+    try {
+      await navigator.clipboard.writeText(FULL_API_DOCS_TEXT);
+      setCopiedAll(true);
+      setTimeout(() => setCopiedAll(false), 1800);
+    } catch {
+      // Clipboard unavailable
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4"
+      onClick={onClose}
+    >
+      <div
+        className="bg-white border border-slate-200 rounded-xl w-full max-w-4xl max-h-[88vh] flex flex-col overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-4">
+          <div className="min-w-0">
+            <h2 className="text-base font-bold text-slate-900">API Docs</h2>
+            <p className="font-mono text-xs text-slate-500 truncate">{BASE_URL}</p>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleCopyAll}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors duration-150 whitespace-nowrap cursor-pointer"
+            >
+              {copiedAll ? (
+                <>
+                  <Check className="w-4 h-4" />
+                  <span>Copied All</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-4 h-4" />
+                  <span>Copy All</span>
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close API Docs"
+              className="p-2 text-slate-500 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors duration-150 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-5 bg-slate-50">
+          <pre className="whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-slate-800 bg-white border border-slate-200 rounded-lg p-4 select-all">
+            {FULL_API_DOCS_TEXT}
+          </pre>
+        </div>
+      </div>
+    </div>
+  );
+}

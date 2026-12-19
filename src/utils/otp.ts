@@ -142,7 +142,8 @@ export function detectOtpLabel(sender: string, subject: string, body: string): s
     combined.includes('password reset') ||
     combined.includes('reset your password') ||
     combined.includes('reset request') ||
-    combined.includes('reset code');
+    combined.includes('reset code') ||
+    combined.includes('forgot');
   const isRegistration =
     combined.includes('confirm your email') ||
     combined.includes('new meta account') ||

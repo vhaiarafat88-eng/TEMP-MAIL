@@ -1,5 +1,6 @@
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Copy, Inbox, Mail, Pencil, RefreshCw, Search, Trash2 } from 'lucide-react';
+import { Check, Code2, Copy, Inbox, Mail, Pencil, RefreshCw, Search, Trash2 } from 'lucide-react';
+import ApiDocsModal from './components/ApiDocsModal';
 import {
   EmailMessage,
   MailProvider,
@@ -52,6 +53,7 @@ export default function App() {
 
   const [copiedEmail, setCopiedEmail] = useState<boolean>(false);
   const [copiedOtpId, setCopiedOtpId] = useState<string | null>(null);
+  const [showApiDocs, setShowApiDocs] = useState<boolean>(false);
 
   const detailCacheRef = useRef<Map<string, EmailMessage>>(new Map());
   const boxRef = useRef<InboxSession | null>(null);
@@ -386,6 +388,15 @@ export default function App() {
                 Paused
               </button>
             </div>
+
+            <button
+              type="button"
+              onClick={() => setShowApiDocs(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Code2 className="w-3.5 h-3.5" />
+              <span>API Docs</span>
+            </button>
 
             <button
               type="button"
@@ -757,6 +768,8 @@ export default function App() {
           </div>
         </section>
       </main>
+
+      <ApiDocsModal isOpen={showApiDocs} onClose={() => setShowApiDocs(false)} />
     </div>
   );
 }

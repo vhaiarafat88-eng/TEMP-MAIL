@@ -194,6 +194,64 @@ async function priyoLivewirePost(
   }
 }
 
+function stripTags(html: string): string {
+  return html
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractOtpServer(text: string): string | null {
+  if (!text) return null;
+  const match1 = text.match(/(?:FB[-\s:]?|code(?:\s+is|\s+est\s+le)?[:\s]+|otp[:\s]+)(\d{4,8})\b/i);
+  if (match1?.[1]) return match1[1];
+  const standaloneLine = text.match(/^\s*(\d{4,8})\s*$/m);
+  if (standaloneLine?.[1]) return standaloneLine[1];
+  const matchSpaced = text.match(/\b(\d{3})[\s-](\d{3})\b/);
+  if (matchSpaced?.[1] && matchSpaced?.[2]) return `${matchSpaced[1]}${matchSpaced[2]}`;
+  const match5to8 = text.match(/\b(\d{5,8})\b/);
+  if (match5to8?.[1]) return match5to8[1];
+  const match4 = text.match(/\b(\d{4})\b/);
+  if (match4?.[1]) return match4[1];
+  return null;
+}
+
+function detectOtpLabelServer(sender: string, subject: string, body: string): string {
+  const combined = `${sender} ${subject} ${body}`.toLowerCase();
+  const isMeta =
+    combined.includes('meta.com') ||
+    combined.includes('meta account') ||
+    combined.includes('new meta');
+  const isReset =
+    combined.includes('password reset') ||
+    combined.includes('reset your password') ||
+    combined.includes('reset request') ||
+    combined.includes('reset code') ||
+    combined.includes('forgot');
+  const isRegistration =
+    combined.includes('confirm your email') ||
+    combined.includes('new meta account') ||
+    combined.includes('registration') ||
+    combined.includes('create account') ||
+    combined.includes('verify your email');
+
+  if (isMeta && isReset) return 'Meta Reset OTP';
+  if (isMeta && isRegistration) return 'Meta Registration OTP';
+  if (isMeta) return 'Meta OTP';
+  if (combined.includes('facebook') || combined.includes('fb-')) {
+    return isReset ? 'Facebook Reset OTP' : 'Facebook OTP';
+  }
+  if (combined.includes('instagram')) {
+    return isReset ? 'Instagram Reset OTP' : 'Instagram OTP';
+  }
+  if (combined.includes('google')) return 'Google OTP';
+  if (isReset) return 'Reset OTP';
+  if (isRegistration) return 'Registration OTP';
+  return 'OTP Code';
+}
+
 function extractPriyoMessages(inboxSnapshot: string) {
   const messages: Array<{
     id: string;
@@ -202,6 +260,8 @@ function extractPriyoMessages(inboxSnapshot: string) {
     text: string;
     html: string;
     created_at: string;
+    otp: string | null;
+    otpLabel: string;
   }> = [];
 
   try {
@@ -227,16 +287,20 @@ function extractPriyoMessages(inboxSnapshot: string) {
           senderName && senderEmail
             ? `${senderName} <${senderEmail}>`
             : senderEmail || senderName || 'Unknown Sender';
+        const subject = String(obj.subject || 'No Subject');
         const content = String(obj.content || obj.body || '');
         const isHtml = /<[a-z][\s\S]*>/i.test(content);
+        const plainBody = isHtml ? stripTags(content) : content;
 
         messages.push({
           id: String(obj.id),
-          subject: String(obj.subject || 'No Subject'),
+          subject,
           sender,
           text: isHtml ? '' : content,
           html: isHtml ? content : '',
           created_at: String(obj.created_at || obj.datediff || ''),
+          otp: extractOtpServer(`${subject}\n${plainBody}`),
+          otpLabel: detectOtpLabelServer(sender, subject, plainBody),
         });
       }
     }
@@ -333,8 +397,13 @@ export function createApiApp() {
         return;
       }
 
-      const data = await upstream.json();
-      res.json(data);
+      const data = (await upstream.json()) as Record<string, unknown>;
+      const sender = String(data.sender || data.from || '');
+      const subject = String(data.subject || '');
+      const rawBody = String(data.text || (typeof data.body === 'string' ? data.body : '') || (typeof data.html === 'string' ? stripTags(data.html) : ''));
+      const otp = extractOtpServer(`${subject}\n${rawBody}`);
+      const otpLabel = detectOtpLabelServer(sender, subject, rawBody);
+      res.json({ ...data, otp, otpLabel });
     } catch {
       res.status(502).json({ error: 'Unable to fetch email detail' });
     }
@@ -455,13 +524,18 @@ export function createApiApp() {
       const sender =
         fromName && fromMail ? `${fromName} <${fromMail}>` : fromMail || fromName || 'Unknown Sender';
 
+      const plainBody = data.text || (data.html ? stripTags(data.html) : '');
+      const subject = data.subject || 'No Subject';
+
       res.json({
         id: mailId,
         sender,
-        subject: data.subject || 'No Subject',
+        subject,
         text: data.text || '',
         html: data.html || '',
         created_at: data.date || '',
+        otp: extractOtpServer(`${subject}\n${plainBody}`),
+        otpLabel: detectOtpLabelServer(sender, subject, plainBody),
       });
     } catch {
       res.status(502).json({ error: 'Unable to fetch TempMail.Plus message' });
