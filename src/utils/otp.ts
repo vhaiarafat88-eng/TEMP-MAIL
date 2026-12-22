@@ -1,4 +1,4 @@
-export type MailProvider = 'tempfastmail' | 'tempmailplus' | 'priyomail';
+export type MailProvider = 'tempfastmail' | 'tempmailplus' | 'priyomail' | 'metamail';
 
 export const TEMPMAIL_PLUS_DOMAINS = [
   'mailto.plus',

@@ -98,7 +98,32 @@ Base URL: ${BASE_URL}
   }
 
 
-4. OTP & TYPE DETECTION (otpLabel)
+4. META.MAIL PROVIDER
+------------------------------------------------------------
+- Create Random Email:
+  POST ${BASE_URL}/api/metamail/create
+  Response: { "email": "eunbzual@clearbeam.pro", "authKey": "29ecd701bedfa65ba7427fbabd17097d" }
+
+- Fetch Inbox + OTP + Type:
+  GET ${BASE_URL}/api/metamail/emails?email=eunbzual@clearbeam.pro&authKey={authKey}
+  Response:
+  {
+    "emails": [
+      {
+        "id": "1797957697667-0",
+        "sender": "notification@email.meta.com",
+        "subject": "Confirm your email address for your new Meta account",
+        "text": "",
+        "html": "...",
+        "created_at": "2026-12-22T...",
+        "otp": "025691",
+        "otpLabel": "Meta Registration OTP"
+      }
+    ]
+  }
+
+
+5. OTP & TYPE DETECTION (otpLabel)
 ------------------------------------------------------------
 All detail/inbox endpoints automatically extract "otp" (4-8 digits) and "otpLabel":
 - "Meta Registration OTP" -> Meta account creation / confirm email
@@ -112,7 +137,7 @@ All detail/inbox endpoints automatically extract "otp" (4-8 digits) and "otpLabe
 - "Registration OTP" / "Reset OTP" / "OTP Code" -> General services
 
 
-5. TELEGRAM BOT EXAMPLE (PYTHON)
+6. TELEGRAM BOT EXAMPLE (PYTHON)
 ------------------------------------------------------------
 import time
 import requests
@@ -124,6 +149,8 @@ def create_inbox(provider="tempfastmail"):
         return requests.post(f"{BASE}/api/email-box", timeout=15).json()
     if provider == "tempmailplus":
         return requests.post(f"{BASE}/api/tempmailplus/create", json={"domain": "mailto.plus"}, timeout=15).json()
+    if provider == "metamail":
+        return requests.post(f"{BASE}/api/metamail/create", timeout=15).json()
     return requests.post(f"{BASE}/api/priyo/random", timeout=15).json()
 
 def poll_otp(provider, box, timeout_sec=60):
@@ -142,6 +169,11 @@ def poll_otp(provider, box, timeout_sec=60):
                 detail = requests.get(f"{BASE}/api/tempmailplus/email/{m['id']}", params={"email": box["email"]}, timeout=15).json()
                 if detail.get("otp"):
                     return detail["otp"], detail.get("otpLabel", "OTP Code")
+        elif provider == "metamail":
+            mails = requests.get(f"{BASE}/api/metamail/emails", params={"email": box["email"], "authKey": box["authKey"]}, timeout=15).json().get("emails", [])
+            for m in mails:
+                if m.get("otp"):
+                    return m["otp"], m.get("otpLabel", "OTP Code")
         elif provider == "priyomail":
             mails = requests.get(f"{BASE}/api/priyo/emails", params={"sessionId": box.get("sessionId", ""), "email": box["email"]}, timeout=15).json().get("emails", [])
             for m in mails:
@@ -151,10 +183,10 @@ def poll_otp(provider, box, timeout_sec=60):
     return None, None
 
 # Example Usage:
-# box = create_inbox("tempfastmail")  # or "tempmailplus" / "priyomail"
+# box = create_inbox("metamail")  # or "tempfastmail" / "tempmailplus" / "priyomail"
 # print("Email:", box["email"])
-# otp, otp_type = poll_otp("tempfastmail", box)
-# print(f"{otp_type}: {otp}")  # e.g. Meta Registration OTP: 801142 | Meta Reset OTP: 59670380
+# otp, otp_type = poll_otp("metamail", box)
+# print(f"{otp_type}: {otp}")  # e.g. Meta Registration OTP: 025691 | Meta Reset OTP: 59670380
 `;
 
 export default function ApiDocsModal({ isOpen, onClose }: ApiDocsModalProps) {

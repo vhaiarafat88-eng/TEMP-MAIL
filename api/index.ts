@@ -31,6 +31,17 @@ const PRIYO_BASE = 'https://priyo.email';
 const PRIYO_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
 
+// ==================== META.MAIL CONFIG ====================
+const META_MAIL_BASE = 'https://api.tempmail.fish/emails';
+const META_MAIL_HEADERS: Record<string, string> = {
+  'User-Agent':
+    'Mozilla/5.0 (Linux; Android 16; Infinix X6886 Build/BP2A.250605.031.A3) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.8154.107 Mobile Safari/537.36',
+  Accept: 'application/json, text/plain, */*',
+  Origin: 'https://tempmail.fish',
+  Referer: 'https://tempmail.fish/',
+  'Accept-Language': 'en-US,en;q=0.9',
+};
+
 interface PriyoSession {
   cookies: Map<string, string>;
   csrf: string;
@@ -701,6 +712,92 @@ export function createApiApp() {
       res.json({ emails });
     } catch {
       res.status(502).json({ error: 'Unable to fetch Priyo Mail inbox' });
+    }
+  });
+
+  // ==================== 4. META.MAIL ROUTES ====================
+  app.post('/api/metamail/create', async (_req: Request, res: Response) => {
+    try {
+      const upstream = await fetchWithTimeout(`${META_MAIL_BASE}/new-email`, {
+        method: 'POST',
+        headers: META_MAIL_HEADERS,
+      });
+
+      if (!upstream.ok) {
+        res.status(upstream.status).json({ error: 'Failed to create Meta.mail inbox' });
+        return;
+      }
+
+      const data = (await upstream.json()) as { email?: string; authKey?: string };
+      if (!data.email || !data.authKey) {
+        res.status(502).json({ error: 'Invalid response from Meta.mail' });
+        return;
+      }
+
+      res.json({ email: data.email, authKey: data.authKey });
+    } catch {
+      res.status(502).json({ error: 'Unable to reach Meta.mail' });
+    }
+  });
+
+  app.get('/api/metamail/emails', async (req: Request, res: Response) => {
+    const email = typeof req.query.email === 'string' ? req.query.email.trim() : '';
+    const authKey = typeof req.query.authKey === 'string' ? req.query.authKey.trim() : '';
+
+    if (!isValidEmail(email) || !isValidId(authKey)) {
+      res.status(400).json({ error: 'Invalid email or authKey' });
+      return;
+    }
+
+    try {
+      const upstream = await fetchWithTimeout(
+        `${META_MAIL_BASE}/emails?emailAddress=${encodeURIComponent(email)}`,
+        {
+          method: 'GET',
+          headers: {
+            ...META_MAIL_HEADERS,
+            authorization: authKey,
+          },
+        }
+      );
+
+      if (!upstream.ok) {
+        res.status(upstream.status).json({ error: 'Failed to fetch Meta.mail inbox' });
+        return;
+      }
+
+      const data = await upstream.json();
+      const rawList = Array.isArray(data) ? data : [];
+
+      const emails = rawList.map((m: Record<string, unknown>, idx: number) => {
+        const sender = String(m.from || 'Unknown Sender').trim();
+        const subject = String(m.subject || 'No Subject').trim();
+        const rawBody = String(m.textBody || m.text || m.html || '');
+        const isHtml = /<[a-z][\s\S]*>/i.test(rawBody);
+        const plainBody = isHtml ? stripTags(rawBody) : rawBody;
+        const ts = m.timestamp;
+        const createdAt =
+          typeof ts === 'number' && Number.isFinite(ts)
+            ? new Date(ts).toISOString()
+            : typeof ts === 'string'
+              ? ts
+              : '';
+
+        return {
+          id: `${ts ?? idx}-${idx}`,
+          sender,
+          subject,
+          text: isHtml ? '' : rawBody,
+          html: isHtml ? rawBody : '',
+          created_at: createdAt,
+          otp: extractOtpServer(`${subject}\n${plainBody}`),
+          otpLabel: detectOtpLabelServer(sender, subject, plainBody),
+        };
+      });
+
+      res.json({ emails });
+    } catch {
+      res.status(502).json({ error: 'Unable to fetch Meta.mail inbox' });
     }
   });
 

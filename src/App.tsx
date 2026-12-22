@@ -16,12 +16,14 @@ interface InboxSession {
   email: string;
   uuid?: string;
   sessionId?: string;
+  authKey?: string;
 }
 
 const PROVIDERS: Array<{ id: MailProvider; label: string }> = [
   { id: 'tempfastmail', label: 'TempFastMail' },
   { id: 'tempmailplus', label: 'TempMail.Plus' },
   { id: 'priyomail', label: 'Priyo Mail' },
+  { id: 'metamail', label: 'Meta.mail' },
 ];
 
 const PROVIDER_STORAGE_KEY = 'tempmail_active_provider';
@@ -30,7 +32,12 @@ const boxStorageKey = (provider: MailProvider) => `tempmail_box_${provider}`;
 export default function App() {
   const [provider, setProvider] = useState<MailProvider>(() => {
     const saved = localStorage.getItem(PROVIDER_STORAGE_KEY);
-    if (saved === 'tempfastmail' || saved === 'tempmailplus' || saved === 'priyomail') {
+    if (
+      saved === 'tempfastmail' ||
+      saved === 'tempmailplus' ||
+      saved === 'priyomail' ||
+      saved === 'metamail'
+    ) {
       return saved;
     }
     return 'tempfastmail';
@@ -98,6 +105,16 @@ export default function App() {
         const res = await fetch(
           `/api/tempmailplus/emails?email=${encodeURIComponent(active.email)}`
         );
+        if (!res.ok) throw new Error('Failed to refresh inbox');
+        const data = (await res.json()) as { emails?: RawEmailSummary[] };
+        rawList = Array.isArray(data.emails) ? data.emails : [];
+      } else if (active.provider === 'metamail') {
+        if (!active.authKey) return;
+        const params = new URLSearchParams({
+          email: active.email,
+          authKey: active.authKey,
+        });
+        const res = await fetch(`/api/metamail/emails?${params.toString()}`);
         if (!res.ok) throw new Error('Failed to refresh inbox');
         const data = (await res.json()) as { emails?: RawEmailSummary[] };
         rawList = Array.isArray(data.emails) ? data.emails : [];
@@ -216,6 +233,13 @@ export default function App() {
             throw new Error(data.error || 'Could not generate TempMail.Plus address');
           }
           nextBox = { provider: 'tempmailplus', email: data.email };
+        } else if (targetProvider === 'metamail') {
+          const res = await fetch('/api/metamail/create', { method: 'POST' });
+          const data = await res.json();
+          if (!res.ok || !data.email || !data.authKey) {
+            throw new Error(data.error || 'Could not generate Meta.mail address');
+          }
+          nextBox = { provider: 'metamail', email: data.email, authKey: data.authKey };
         } else {
           const res = await fetch('/api/priyo/random', { method: 'POST' });
           const data = await res.json();
@@ -240,7 +264,7 @@ export default function App() {
   const handleSetCustomEmail = async (e: FormEvent) => {
     e.preventDefault();
     const cleanUser = customUsername.trim().toLowerCase();
-    if (!cleanUser || !customDomain || provider === 'tempfastmail') return;
+    if (!cleanUser || !customDomain || (provider !== 'tempmailplus' && provider !== 'priyomail')) return;
 
     setIsCreatingBox(true);
     setError(null);
@@ -488,7 +512,7 @@ export default function App() {
                 )}
               </button>
 
-              {provider !== 'tempfastmail' && (
+              {(provider === 'tempmailplus' || provider === 'priyomail') && (
                 <button
                   type="button"
                   disabled={isCreatingBox}
@@ -517,7 +541,7 @@ export default function App() {
           </div>
 
           {/* Custom Username + Domain Form (TempMail.Plus & Priyo Mail) */}
-          {showCustomForm && provider !== 'tempfastmail' && (
+          {showCustomForm && (provider === 'tempmailplus' || provider === 'priyomail') && (
             <form
               onSubmit={handleSetCustomEmail}
               className="pt-4 border-t border-slate-200 flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5"
