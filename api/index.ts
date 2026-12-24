@@ -42,6 +42,18 @@ const META_MAIL_HEADERS: Record<string, string> = {
   'Accept-Language': 'en-US,en;q=0.9',
 };
 
+// ==================== TT.MAIL CONFIG ====================
+const TT_MAIL_BASE = 'https://api.tempamail.com/webapp';
+const TT_MAIL_APP_UUID = 'com-tempfreemail-ad';
+const TT_MAIL_HEADERS: Record<string, string> = {
+  'User-Agent':
+    'Mozilla/5.0 (Linux; Android 16; Infinix X6886 Build/BP2A.250605.031.A3) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.8154.107 Mobile Safari/537.36',
+  Accept: 'application/json, text/plain, */*',
+  'Content-Type': 'application/x-www-form-urlencoded',
+  Origin: 'https://tempfreemail.com',
+  'Accept-Language': 'en-US,en;q=0.9',
+};
+
 interface PriyoSession {
   cookies: Map<string, string>;
   csrf: string;
@@ -247,9 +259,13 @@ function detectOtpLabelServer(sender: string, subject: string, body: string): st
     combined.includes('registration') ||
     combined.includes('create account') ||
     combined.includes('verify your email');
+  const isLogin =
+    combined.includes('to log in') ||
+    combined.includes('login code');
 
   if (isMeta && isReset) return 'Meta Reset OTP';
   if (isMeta && isRegistration) return 'Meta Registration OTP';
+  if (isMeta && isLogin) return 'Meta Login OTP';
   if (isMeta) return 'Meta OTP';
   if (combined.includes('facebook') || combined.includes('fb-')) {
     return isReset ? 'Facebook Reset OTP' : 'Facebook OTP';
@@ -798,6 +814,135 @@ export function createApiApp() {
       res.json({ emails });
     } catch {
       res.status(502).json({ error: 'Unable to fetch Meta.mail inbox' });
+    }
+  });
+
+  // ==================== 5. TT.MAIL ROUTES ====================
+  app.post('/api/ttmail/create', async (req: Request, res: Response) => {
+    const providedUuid = typeof req.body?.uuid === 'string' ? req.body.uuid.trim() : '';
+
+    try {
+      if (isValidId(providedUuid) && providedUuid.length >= 8) {
+        const randomRes = await fetchWithTimeout(`${TT_MAIL_BASE}/email/random`, {
+          method: 'POST',
+          headers: TT_MAIL_HEADERS,
+          body: new URLSearchParams({ uuid: providedUuid }).toString(),
+        });
+
+        if (randomRes.ok) {
+          const randomData = (await randomRes.json()) as {
+            email?: { id?: number | string; address?: string };
+          };
+          if (randomData?.email?.address && randomData?.email?.id !== undefined) {
+            res.json({
+              email: randomData.email.address,
+              uuid: providedUuid,
+              emailId: String(randomData.email.id),
+            });
+            return;
+          }
+        }
+      }
+
+      const clientRes = await fetchWithTimeout(`${TT_MAIL_BASE}/client/create`, {
+        method: 'POST',
+        headers: TT_MAIL_HEADERS,
+        body: new URLSearchParams({ app_uuid: TT_MAIL_APP_UUID }).toString(),
+      });
+
+      if (!clientRes.ok) {
+        res.status(clientRes.status).json({ error: 'Failed to initialize TT.MAIL inbox' });
+        return;
+      }
+
+      const clientData = (await clientRes.json()) as {
+        client?: { uuid?: string };
+        email?: { id?: number | string; address?: string };
+      };
+
+      const clientUuid = clientData?.client?.uuid;
+      const emailAddress = clientData?.email?.address;
+      const emailId = clientData?.email?.id;
+
+      if (!clientUuid || !emailAddress || emailId === undefined) {
+        res.status(502).json({ error: 'Invalid response from TT.MAIL' });
+        return;
+      }
+
+      res.json({
+        email: emailAddress,
+        uuid: clientUuid,
+        emailId: String(emailId),
+      });
+    } catch {
+      res.status(502).json({ error: 'Unable to reach TT.MAIL' });
+    }
+  });
+
+  app.get('/api/ttmail/emails', async (req: Request, res: Response) => {
+    const uuid = typeof req.query.uuid === 'string' ? req.query.uuid.trim() : '';
+    const emailId = typeof req.query.emailId === 'string' ? req.query.emailId.trim() : '';
+
+    if (!isValidId(uuid) || uuid.length < 8 || !isValidId(emailId)) {
+      res.status(400).json({ error: 'Invalid TT.MAIL uuid or emailId' });
+      return;
+    }
+
+    try {
+      const upstream = await fetchWithTimeout(`${TT_MAIL_BASE}/messages`, {
+        method: 'POST',
+        headers: TT_MAIL_HEADERS,
+        body: new URLSearchParams({
+          uuid,
+          selected_email_id: emailId,
+          known_message_id: '0',
+        }).toString(),
+      });
+
+      if (!upstream.ok) {
+        res.status(upstream.status).json({ error: 'Failed to fetch TT.MAIL inbox' });
+        return;
+      }
+
+      const data = (await upstream.json()) as { messages?: Array<Record<string, unknown>> };
+      const rawList = Array.isArray(data?.messages)
+        ? data.messages.filter((m) => m.email_id === undefined || String(m.email_id) === emailId)
+        : [];
+
+      const emails = rawList.map((m, idx) => {
+        let sender = 'Unknown Sender';
+        const rawFrom = m.from;
+        if (typeof rawFrom === 'string') {
+          try {
+            const parsedFrom = JSON.parse(rawFrom) as { name?: string; address?: string };
+            const name = (parsedFrom.name || '').trim();
+            const address = (parsedFrom.address || '').trim();
+            sender = name && address ? `${name} <${address}>` : address || name || rawFrom;
+          } catch {
+            sender = rawFrom.trim() || 'Unknown Sender';
+          }
+        }
+
+        const subject = String(m.subject || 'No Subject').trim();
+        const rawBody = String(m.body || m.text || m.html || '');
+        const isHtml = /<[a-z][\s\S]*>/i.test(rawBody);
+        const plainBody = isHtml ? stripTags(rawBody) : rawBody;
+
+        return {
+          id: String(m.id ?? idx),
+          sender,
+          subject,
+          text: isHtml ? '' : rawBody,
+          html: isHtml ? rawBody : '',
+          created_at: String(m.created_at || ''),
+          otp: extractOtpServer(`${subject}\n${plainBody}`),
+          otpLabel: detectOtpLabelServer(sender, subject, plainBody),
+        };
+      });
+
+      res.json({ emails });
+    } catch {
+      res.status(502).json({ error: 'Unable to fetch TT.MAIL inbox' });
     }
   });
 

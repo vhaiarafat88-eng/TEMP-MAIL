@@ -123,13 +123,41 @@ Base URL: ${BASE_URL}
   }
 
 
-5. OTP & TYPE DETECTION (otpLabel)
+5. TT.MAIL PROVIDER
+------------------------------------------------------------
+- Create Random Email:
+  POST ${BASE_URL}/api/ttmail/create
+  Body (optional): { "uuid": "existing-client-uuid" }
+  Response: { "email": "kifidagi@vgmale.com", "uuid": "client-uuid", "emailId": "22068180" }
+
+- Fetch Inbox + OTP + Type:
+  GET ${BASE_URL}/api/ttmail/emails?uuid={uuid}&emailId={emailId}
+  Response:
+  {
+    "emails": [
+      {
+        "id": "49773571",
+        "sender": "Meta <security@account.meta.com>",
+        "subject": "Confirm your email address for your new Meta account",
+        "text": "",
+        "html": "...",
+        "created_at": "2026-12-24T15:01:03.000000Z",
+        "otp": "463745",
+        "otpLabel": "Meta Registration OTP"
+      }
+    ]
+  }
+
+
+6. OTP & TYPE DETECTION (otpLabel)
 ------------------------------------------------------------
 All detail/inbox endpoints automatically extract "otp" (4-8 digits) and "otpLabel":
 - "Meta Registration OTP" -> Meta account creation / confirm email
   (sender: security@account.meta.com | subject: Confirm your email address for your new Meta account)
 - "Meta Reset OTP" -> Meta password reset / forgot password
   (sender: notification@email.meta.com | subject: Your password reset request / forgot)
+- "Meta Login OTP" -> Meta login code
+  (subject: Use code ... to log in)
 - "Meta OTP" -> Other Meta emails
 - "Facebook OTP" / "Facebook Reset OTP" -> Facebook emails
 - "Instagram OTP / Instagram Reset OTP" -> Instagram emails
@@ -137,7 +165,7 @@ All detail/inbox endpoints automatically extract "otp" (4-8 digits) and "otpLabe
 - "Registration OTP" / "Reset OTP" / "OTP Code" -> General services
 
 
-6. TELEGRAM BOT EXAMPLE (PYTHON)
+7. TELEGRAM BOT EXAMPLE (PYTHON)
 ------------------------------------------------------------
 import time
 import requests
@@ -151,6 +179,8 @@ def create_inbox(provider="tempfastmail"):
         return requests.post(f"{BASE}/api/tempmailplus/create", json={"domain": "mailto.plus"}, timeout=15).json()
     if provider == "metamail":
         return requests.post(f"{BASE}/api/metamail/create", timeout=15).json()
+    if provider == "ttmail":
+        return requests.post(f"{BASE}/api/ttmail/create", json={}, timeout=15).json()
     return requests.post(f"{BASE}/api/priyo/random", timeout=15).json()
 
 def poll_otp(provider, box, timeout_sec=60):
@@ -174,6 +204,11 @@ def poll_otp(provider, box, timeout_sec=60):
             for m in mails:
                 if m.get("otp"):
                     return m["otp"], m.get("otpLabel", "OTP Code")
+        elif provider == "ttmail":
+            mails = requests.get(f"{BASE}/api/ttmail/emails", params={"uuid": box["uuid"], "emailId": box["emailId"]}, timeout=15).json().get("emails", [])
+            for m in mails:
+                if m.get("otp"):
+                    return m["otp"], m.get("otpLabel", "OTP Code")
         elif provider == "priyomail":
             mails = requests.get(f"{BASE}/api/priyo/emails", params={"sessionId": box.get("sessionId", ""), "email": box["email"]}, timeout=15).json().get("emails", [])
             for m in mails:
@@ -183,10 +218,10 @@ def poll_otp(provider, box, timeout_sec=60):
     return None, None
 
 # Example Usage:
-# box = create_inbox("metamail")  # or "tempfastmail" / "tempmailplus" / "priyomail"
+# box = create_inbox("ttmail")  # or "tempfastmail" / "tempmailplus" / "priyomail" / "metamail"
 # print("Email:", box["email"])
-# otp, otp_type = poll_otp("metamail", box)
-# print(f"{otp_type}: {otp}")  # e.g. Meta Registration OTP: 025691 | Meta Reset OTP: 59670380
+# otp, otp_type = poll_otp("ttmail", box)
+# print(f"{otp_type}: {otp}")  # e.g. Meta Registration OTP: 463745 | Meta Reset OTP: 59670380
 `;
 
 export default function ApiDocsModal({ isOpen, onClose }: ApiDocsModalProps) {

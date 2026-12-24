@@ -17,6 +17,7 @@ interface InboxSession {
   uuid?: string;
   sessionId?: string;
   authKey?: string;
+  emailId?: string;
 }
 
 const PROVIDERS: Array<{ id: MailProvider; label: string }> = [
@@ -24,6 +25,7 @@ const PROVIDERS: Array<{ id: MailProvider; label: string }> = [
   { id: 'tempmailplus', label: 'TempMail.Plus' },
   { id: 'priyomail', label: 'Priyo Mail' },
   { id: 'metamail', label: 'Meta.mail' },
+  { id: 'ttmail', label: 'TT.MAIL' },
 ];
 
 const PROVIDER_STORAGE_KEY = 'tempmail_active_provider';
@@ -36,7 +38,8 @@ export default function App() {
       saved === 'tempfastmail' ||
       saved === 'tempmailplus' ||
       saved === 'priyomail' ||
-      saved === 'metamail'
+      saved === 'metamail' ||
+      saved === 'ttmail'
     ) {
       return saved;
     }
@@ -115,6 +118,16 @@ export default function App() {
           authKey: active.authKey,
         });
         const res = await fetch(`/api/metamail/emails?${params.toString()}`);
+        if (!res.ok) throw new Error('Failed to refresh inbox');
+        const data = (await res.json()) as { emails?: RawEmailSummary[] };
+        rawList = Array.isArray(data.emails) ? data.emails : [];
+      } else if (active.provider === 'ttmail') {
+        if (!active.uuid || !active.emailId) return;
+        const params = new URLSearchParams({
+          uuid: active.uuid,
+          emailId: active.emailId,
+        });
+        const res = await fetch(`/api/ttmail/emails?${params.toString()}`);
         if (!res.ok) throw new Error('Failed to refresh inbox');
         const data = (await res.json()) as { emails?: RawEmailSummary[] };
         rawList = Array.isArray(data.emails) ? data.emails : [];
@@ -240,6 +253,22 @@ export default function App() {
             throw new Error(data.error || 'Could not generate Meta.mail address');
           }
           nextBox = { provider: 'metamail', email: data.email, authKey: data.authKey };
+        } else if (targetProvider === 'ttmail') {
+          const res = await fetch('/api/ttmail/create', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({}),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.email || !data.uuid || !data.emailId) {
+            throw new Error(data.error || 'Could not generate TT.MAIL address');
+          }
+          nextBox = {
+            provider: 'ttmail',
+            email: data.email,
+            uuid: data.uuid,
+            emailId: data.emailId,
+          };
         } else {
           const res = await fetch('/api/priyo/random', { method: 'POST' });
           const data = await res.json();

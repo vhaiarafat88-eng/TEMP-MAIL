@@ -1,4 +1,4 @@
-export type MailProvider = 'tempfastmail' | 'tempmailplus' | 'priyomail' | 'metamail';
+export type MailProvider = 'tempfastmail' | 'tempmailplus' | 'priyomail' | 'metamail' | 'ttmail';
 
 export const TEMPMAIL_PLUS_DOMAINS = [
   'mailto.plus',
@@ -150,9 +150,13 @@ export function detectOtpLabel(sender: string, subject: string, body: string): s
     combined.includes('registration') ||
     combined.includes('create account') ||
     combined.includes('verify your email');
+  const isLogin =
+    combined.includes('to log in') ||
+    combined.includes('login code');
 
   if (isMeta && isReset) return 'Meta Reset OTP';
   if (isMeta && isRegistration) return 'Meta Registration OTP';
+  if (isMeta && isLogin) return 'Meta Login OTP';
   if (isMeta) return 'Meta OTP';
 
   if (combined.includes('facebook') || combined.includes('fb-')) {
