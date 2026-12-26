@@ -70,6 +70,7 @@ export interface RawEmailSummary {
   id?: string;
   sender?: string;
   from?: string;
+  to?: string;
   subject?: string;
   text?: string;
   html?: string;
@@ -83,6 +84,7 @@ export interface RawEmailSummary {
 export interface EmailMessage {
   id: string;
   sender: string;
+  recipient?: string;
   subject: string;
   text: string;
   html: string;
@@ -91,40 +93,85 @@ export interface EmailMessage {
   otpLabel: string;
 }
 
+const HTML_TAG_PATTERN = /<\/?(?:html|head|body|table|thead|tbody|tr|td|th|div|p|span|br|a|img|h[1-6]|ul|ol|li|section|article)\b[^>]*>/i;
+
 export function stripHtmlToText(html: string): string {
   if (!html) return '';
+  const spacedHtml = html
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<noscript[\s\S]*?<\/noscript>/gi, ' ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:div|p|td|th|tr|li|h[1-6]|table|thead|tbody|section|article|blockquote)>/gi, '\n')
+    .replace(/<\/(?:span|a|strong|b|em|i|font|label)>/gi, ' ');
+
+  let extracted = '';
   if (typeof DOMParser === 'undefined') {
-    return html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    extracted = spacedHtml
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;/gi, "'");
+  } else {
+    const doc = new DOMParser().parseFromString(spacedHtml, 'text/html');
+    doc.querySelectorAll('script, style, noscript').forEach((el) => el.remove());
+    extracted = doc.body.textContent || '';
   }
-  const doc = new DOMParser().parseFromString(html, 'text/html');
-  doc.querySelectorAll('script, style, noscript').forEach((el) => el.remove());
-  return (doc.body.textContent || '').replace(/\n{3,}/g, '\n\n').trim();
+
+  return extracted
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t\f\v]+/g, ' ')
+    .replace(/ *\n */g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
 }
 
 export function extractOtp(text: string): string | null {
   if (!text) return null;
 
-  const match1 = text.match(/(?:FB[-\s:]?|code(?:\s+is|\s+est\s+le)?[:\s]+|otp[:\s]+)(\d{4,8})\b/i);
+  const normalized = text.replace(/\r\n?/g, '\n');
+
+  const match1 = normalized.match(
+    /(?:FB[-\s:]?|(?:confirmation|login|security|verification|reset|one-time|2fa|auth)?\s*code(?:\s+is|\s+est\s+le)?[:\s-]+|otp(?:\s+is)?[:\s-]+)(\d{4,8})\b/i
+  );
   if (match1?.[1]) {
     return match1[1];
   }
 
-  const standaloneLine = text.match(/^\s*(\d{4,8})\s*$/m);
+  const matchSuffix = normalized.match(/\b(\d{4,8})\s+is\s+your\b/i);
+  if (matchSuffix?.[1]) {
+    return matchSuffix[1];
+  }
+
+  const standaloneLine = normalized.match(/^[ \t]*(\d{4,8})[ \t]*$/m);
   if (standaloneLine?.[1]) {
     return standaloneLine[1];
   }
 
-  const matchSpaced = text.match(/\b(\d{3})[\s-](\d{3})\b/);
+  const matchSpaced = normalized.match(/\b(\d{3})[\s-](\d{3})\b/);
   if (matchSpaced?.[1] && matchSpaced?.[2]) {
     return `${matchSpaced[1]}${matchSpaced[2]}`;
   }
 
-  const match5to8 = text.match(/\b(\d{5,8})\b/);
-  if (match5to8?.[1]) {
-    return match5to8[1];
+  const withoutPostalZip = normalized.replace(
+    /(?:,\s*|\b)(?:AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|DC)\s+\d{5}(?:-\d{4})?\b/g,
+    ' '
+  );
+
+  const match6to8 = withoutPostalZip.match(/\b(\d{6,8})\b/);
+  if (match6to8?.[1]) {
+    return match6to8[1];
   }
 
-  const match4 = text.match(/\b(\d{4})\b/);
+  const match5 = withoutPostalZip.match(/\b(\d{5})\b/);
+  if (match5?.[1]) {
+    return match5[1];
+  }
+
+  const match4 = withoutPostalZip.match(/\b(\d{4})\b/);
   if (match4?.[1]) {
     return match4[1];
   }
@@ -187,18 +234,23 @@ export function normalizeEmail(raw: RawEmailSummary): EmailMessage | null {
         : '';
 
   const text = rawText
-    ? rawText.includes('<') && !raw.text
+    ? HTML_TAG_PATTERN.test(rawText)
       ? stripHtmlToText(rawText)
       : rawText
     : stripHtmlToText(html);
   const receivedAt = raw.created_at || raw.createdAt || raw.received_at || raw.date || '';
   const fullBody = text || stripHtmlToText(html);
-  const otp = extractOtp(`${subject}\n${fullBody}`);
+  const otp =
+    extractOtp(`${subject}\n${fullBody}`) ||
+    (html ? extractOtp(`${subject}\n${stripHtmlToText(html)}`) : null);
   const otpLabel = detectOtpLabel(sender, subject, fullBody);
+
+  const recipient = typeof raw.to === 'string' && raw.to.trim() ? raw.to.trim() : undefined;
 
   return {
     id,
     sender,
+    recipient,
     subject,
     text,
     html,

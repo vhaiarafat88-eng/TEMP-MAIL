@@ -217,27 +217,62 @@ async function priyoLivewirePost(
   }
 }
 
+const HTML_TAG_PATTERN = /<\/?(?:html|head|body|table|thead|tbody|tr|td|th|div|p|span|br|a|img|h[1-6]|ul|ol|li|section|article)\b[^>]*>/i;
+
 function stripTags(html: string): string {
   return html
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<noscript[\s\S]*?<\/noscript>/gi, ' ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:div|p|td|th|tr|li|h[1-6]|table|thead|tbody|section|article|blockquote)>/gi, '\n')
+    .replace(/<\/(?:span|a|strong|b|em|i|font|label)>/gi, ' ')
     .replace(/<[^>]+>/g, ' ')
-    .replace(/\s+/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t\f\v]+/g, ' ')
+    .replace(/ *\n */g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
 
 function extractOtpServer(text: string): string | null {
   if (!text) return null;
-  const match1 = text.match(/(?:FB[-\s:]?|code(?:\s+is|\s+est\s+le)?[:\s]+|otp[:\s]+)(\d{4,8})\b/i);
+  const normalized = text.replace(/\r\n?/g, '\n');
+
+  const match1 = normalized.match(
+    /(?:FB[-\s:]?|(?:confirmation|login|security|verification|reset|one-time|2fa|auth)?\s*code(?:\s+is|\s+est\s+le)?[:\s-]+|otp(?:\s+is)?[:\s-]+)(\d{4,8})\b/i
+  );
   if (match1?.[1]) return match1[1];
-  const standaloneLine = text.match(/^\s*(\d{4,8})\s*$/m);
+
+  const matchSuffix = normalized.match(/\b(\d{4,8})\s+is\s+your\b/i);
+  if (matchSuffix?.[1]) return matchSuffix[1];
+
+  const standaloneLine = normalized.match(/^[ \t]*(\d{4,8})[ \t]*$/m);
   if (standaloneLine?.[1]) return standaloneLine[1];
-  const matchSpaced = text.match(/\b(\d{3})[\s-](\d{3})\b/);
+
+  const matchSpaced = normalized.match(/\b(\d{3})[\s-](\d{3})\b/);
   if (matchSpaced?.[1] && matchSpaced?.[2]) return `${matchSpaced[1]}${matchSpaced[2]}`;
-  const match5to8 = text.match(/\b(\d{5,8})\b/);
-  if (match5to8?.[1]) return match5to8[1];
-  const match4 = text.match(/\b(\d{4})\b/);
+
+  const withoutPostalZip = normalized.replace(
+    /(?:,\s*|\b)(?:AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|DC)\s+\d{5}(?:-\d{4})?\b/g,
+    ' '
+  );
+
+  const match6to8 = withoutPostalZip.match(/\b(\d{6,8})\b/);
+  if (match6to8?.[1]) return match6to8[1];
+
+  const match5 = withoutPostalZip.match(/\b(\d{5})\b/);
+  if (match5?.[1]) return match5[1];
+
+  const match4 = withoutPostalZip.match(/\b(\d{4})\b/);
   if (match4?.[1]) return match4[1];
+
   return null;
 }
 
@@ -351,7 +386,7 @@ export function createApiApp() {
   });
 
   // ==================== 1. TEMPFASTMAIL ROUTES ====================
-  app.post('/api/email-box', async (_req: Request, res: Response) => {
+  app.post('/api/v2/fastmail/inbox', async (_req: Request, res: Response) => {
     try {
       const upstream = await fetchWithTimeout(`${TEMPFASTMAIL_BASE}/email-box`, {
         method: 'POST',
@@ -375,7 +410,7 @@ export function createApiApp() {
     }
   });
 
-  app.get('/api/email-box/:boxUuid/emails', async (req: Request, res: Response) => {
+  app.get('/api/v2/fastmail/inbox/:boxUuid/messages', async (req: Request, res: Response) => {
     const boxUuid = Array.isArray(req.params.boxUuid) ? req.params.boxUuid[0] : req.params.boxUuid;
     if (!isValidId(boxUuid) || boxUuid.length < 8) {
       res.status(400).json({ error: 'Invalid inbox ID' });
@@ -404,7 +439,7 @@ export function createApiApp() {
     }
   });
 
-  app.get('/api/email-box/:boxUuid/email/:emailUuid', async (req: Request, res: Response) => {
+  app.get('/api/v2/fastmail/inbox/:boxUuid/message/:emailUuid', async (req: Request, res: Response) => {
     const boxUuid = Array.isArray(req.params.boxUuid) ? req.params.boxUuid[0] : req.params.boxUuid;
     const emailUuid = Array.isArray(req.params.emailUuid) ? req.params.emailUuid[0] : req.params.emailUuid;
 
@@ -427,9 +462,13 @@ export function createApiApp() {
       const data = (await upstream.json()) as Record<string, unknown>;
       const sender = String(data.sender || data.from || '');
       const subject = String(data.subject || '');
-      const rawBody = String(data.text || (typeof data.body === 'string' ? data.body : '') || (typeof data.html === 'string' ? stripTags(data.html) : ''));
-      const otp = extractOtpServer(`${subject}\n${rawBody}`);
-      const otpLabel = detectOtpLabelServer(sender, subject, rawBody);
+      const rawCandidate = String(
+        data.text || (typeof data.body === 'string' ? data.body : '') || (typeof data.html === 'string' ? data.html : '')
+      );
+      const rawBody = HTML_TAG_PATTERN.test(rawCandidate) ? stripTags(rawCandidate) : rawCandidate;
+      const htmlFallback = typeof data.html === 'string' ? stripTags(data.html) : '';
+      const otp = extractOtpServer(`${subject}\n${rawBody}`) || (htmlFallback ? extractOtpServer(`${subject}\n${htmlFallback}`) : null);
+      const otpLabel = detectOtpLabelServer(sender, subject, rawBody || htmlFallback);
       res.json({ ...data, otp, otpLabel });
     } catch {
       res.status(502).json({ error: 'Unable to fetch email detail' });
@@ -437,7 +476,7 @@ export function createApiApp() {
   });
 
   // ==================== 2. TEMPMAIL.PLUS ROUTES ====================
-  app.post('/api/tempmailplus/create', async (req: Request, res: Response) => {
+  app.post('/api/v2/plusmail/address', async (req: Request, res: Response) => {
     const { username, domain } = (req.body || {}) as { username?: string; domain?: string };
     const chosenDomain =
       typeof domain === 'string' && TEMPMAIL_PLUS_DOMAINS.has(domain.trim().toLowerCase())
@@ -453,7 +492,7 @@ export function createApiApp() {
     res.json({ email });
   });
 
-  app.get('/api/tempmailplus/emails', async (req: Request, res: Response) => {
+  app.get('/api/v2/plusmail/messages', async (req: Request, res: Response) => {
     const email = typeof req.query.email === 'string' ? req.query.email.trim() : '';
     if (!isValidEmail(email)) {
       res.status(400).json({ error: 'Invalid email address' });
@@ -509,7 +548,7 @@ export function createApiApp() {
     }
   });
 
-  app.get('/api/tempmailplus/email/:mailId', async (req: Request, res: Response) => {
+  app.get('/api/v2/plusmail/message/:mailId', async (req: Request, res: Response) => {
     const mailId = Array.isArray(req.params.mailId) ? req.params.mailId[0] : req.params.mailId;
     const email = typeof req.query.email === 'string' ? req.query.email.trim() : '';
 
@@ -551,7 +590,8 @@ export function createApiApp() {
       const sender =
         fromName && fromMail ? `${fromName} <${fromMail}>` : fromMail || fromName || 'Unknown Sender';
 
-      const plainBody = data.text || (data.html ? stripTags(data.html) : '');
+      const rawPlain = data.text || data.html || '';
+      const plainBody = HTML_TAG_PATTERN.test(rawPlain) ? stripTags(rawPlain) : rawPlain;
       const subject = data.subject || 'No Subject';
 
       res.json({
@@ -570,7 +610,7 @@ export function createApiApp() {
   });
 
   // ==================== 3. PRIYOMAIL ROUTES ====================
-  app.post('/api/priyo/random', async (_req: Request, res: Response) => {
+  app.post('/api/v2/priyobox/generate', async (_req: Request, res: Response) => {
     pruneStalePriyoSessions();
     try {
       const session: PriyoSession = {
@@ -612,7 +652,7 @@ export function createApiApp() {
     }
   });
 
-  app.post('/api/priyo/custom', async (req: Request, res: Response) => {
+  app.post('/api/v2/priyobox/custom-address', async (req: Request, res: Response) => {
     pruneStalePriyoSessions();
     const { username, domain } = (req.body || {}) as { username?: string; domain?: string };
     const cleanUser = typeof username === 'string' ? username.trim().toLowerCase() : '';
@@ -664,7 +704,7 @@ export function createApiApp() {
     }
   });
 
-  app.get('/api/priyo/emails', async (req: Request, res: Response) => {
+  app.get('/api/v2/priyobox/messages', async (req: Request, res: Response) => {
     const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId.trim() : '';
     const email = typeof req.query.email === 'string' ? req.query.email.trim() : '';
 
@@ -732,7 +772,7 @@ export function createApiApp() {
   });
 
   // ==================== 4. META.MAIL ROUTES ====================
-  app.post('/api/metamail/create', async (_req: Request, res: Response) => {
+  app.post('/api/v2/metabox/generate', async (_req: Request, res: Response) => {
     try {
       const upstream = await fetchWithTimeout(`${META_MAIL_BASE}/new-email`, {
         method: 'POST',
@@ -756,7 +796,7 @@ export function createApiApp() {
     }
   });
 
-  app.get('/api/metamail/emails', async (req: Request, res: Response) => {
+  app.get('/api/v2/metabox/messages', async (req: Request, res: Response) => {
     const email = typeof req.query.email === 'string' ? req.query.email.trim() : '';
     const authKey = typeof req.query.authKey === 'string' ? req.query.authKey.trim() : '';
 
@@ -818,7 +858,7 @@ export function createApiApp() {
   });
 
   // ==================== 5. TT.MAIL ROUTES ====================
-  app.post('/api/ttmail/create', async (req: Request, res: Response) => {
+  app.post('/api/v2/ttbox/generate', async (req: Request, res: Response) => {
     const providedUuid = typeof req.body?.uuid === 'string' ? req.body.uuid.trim() : '';
 
     try {
@@ -879,7 +919,7 @@ export function createApiApp() {
     }
   });
 
-  app.get('/api/ttmail/emails', async (req: Request, res: Response) => {
+  app.get('/api/v2/ttbox/messages', async (req: Request, res: Response) => {
     const uuid = typeof req.query.uuid === 'string' ? req.query.uuid.trim() : '';
     const emailId = typeof req.query.emailId === 'string' ? req.query.emailId.trim() : '';
 
@@ -944,6 +984,10 @@ export function createApiApp() {
     } catch {
       res.status(502).json({ error: 'Unable to fetch TT.MAIL inbox' });
     }
+  });
+
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'Endpoint not found' });
   });
 
   return app;

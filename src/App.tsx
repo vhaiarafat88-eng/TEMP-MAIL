@@ -100,13 +100,15 @@ export default function App() {
 
       if (active.provider === 'tempfastmail') {
         if (!active.uuid) return;
-        const res = await fetch(`/api/email-box/${encodeURIComponent(active.uuid)}/emails`);
+        const res = await fetch(
+          `/api/v2/fastmail/inbox/${encodeURIComponent(active.uuid)}/messages`
+        );
         if (!res.ok) throw new Error('Failed to refresh inbox');
         const data = (await res.json()) as { emails?: RawEmailSummary[] };
         rawList = Array.isArray(data.emails) ? data.emails : [];
       } else if (active.provider === 'tempmailplus') {
         const res = await fetch(
-          `/api/tempmailplus/emails?email=${encodeURIComponent(active.email)}`
+          `/api/v2/plusmail/messages?email=${encodeURIComponent(active.email)}`
         );
         if (!res.ok) throw new Error('Failed to refresh inbox');
         const data = (await res.json()) as { emails?: RawEmailSummary[] };
@@ -117,7 +119,7 @@ export default function App() {
           email: active.email,
           authKey: active.authKey,
         });
-        const res = await fetch(`/api/metamail/emails?${params.toString()}`);
+        const res = await fetch(`/api/v2/metabox/messages?${params.toString()}`);
         if (!res.ok) throw new Error('Failed to refresh inbox');
         const data = (await res.json()) as { emails?: RawEmailSummary[] };
         rawList = Array.isArray(data.emails) ? data.emails : [];
@@ -127,14 +129,14 @@ export default function App() {
           uuid: active.uuid,
           emailId: active.emailId,
         });
-        const res = await fetch(`/api/ttmail/emails?${params.toString()}`);
+        const res = await fetch(`/api/v2/ttbox/messages?${params.toString()}`);
         if (!res.ok) throw new Error('Failed to refresh inbox');
         const data = (await res.json()) as { emails?: RawEmailSummary[] };
         rawList = Array.isArray(data.emails) ? data.emails : [];
       } else {
         const params = new URLSearchParams({ email: active.email });
         if (active.sessionId) params.set('sessionId', active.sessionId);
-        const res = await fetch(`/api/priyo/emails?${params.toString()}`);
+        const res = await fetch(`/api/v2/priyobox/messages?${params.toString()}`);
         if (!res.ok) throw new Error('Failed to refresh inbox');
         const data = (await res.json()) as { emails?: RawEmailSummary[] };
         rawList = Array.isArray(data.emails) ? data.emails : [];
@@ -166,7 +168,7 @@ export default function App() {
           try {
             if (active.provider === 'tempfastmail' && active.uuid) {
               const detailRes = await fetch(
-                `/api/email-box/${encodeURIComponent(active.uuid)}/email/${encodeURIComponent(summary.id)}`
+                `/api/v2/fastmail/inbox/${encodeURIComponent(active.uuid)}/message/${encodeURIComponent(summary.id)}`
               );
               if (detailRes.ok) {
                 const detailJson = (await detailRes.json()) as RawEmailSummary;
@@ -175,7 +177,7 @@ export default function App() {
               }
             } else if (active.provider === 'tempmailplus') {
               const detailRes = await fetch(
-                `/api/tempmailplus/email/${encodeURIComponent(summary.id)}?email=${encodeURIComponent(active.email)}`
+                `/api/v2/plusmail/message/${encodeURIComponent(summary.id)}?email=${encodeURIComponent(active.email)}`
               );
               if (detailRes.ok) {
                 const detailJson = (await detailRes.json()) as RawEmailSummary;
@@ -227,7 +229,7 @@ export default function App() {
         let nextBox: InboxSession;
 
         if (targetProvider === 'tempfastmail') {
-          const res = await fetch('/api/email-box', { method: 'POST' });
+          const res = await fetch('/api/v2/fastmail/inbox', { method: 'POST' });
           const data = await res.json();
           if (!res.ok || !data.email || !data.uuid) {
             throw new Error(data.error || 'Could not generate TempFastMail address');
@@ -236,7 +238,7 @@ export default function App() {
         } else if (targetProvider === 'tempmailplus') {
           const randomDomain =
             TEMPMAIL_PLUS_DOMAINS[Math.floor(Math.random() * TEMPMAIL_PLUS_DOMAINS.length)];
-          const res = await fetch('/api/tempmailplus/create', {
+          const res = await fetch('/api/v2/plusmail/address', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ domain: randomDomain }),
@@ -247,14 +249,14 @@ export default function App() {
           }
           nextBox = { provider: 'tempmailplus', email: data.email };
         } else if (targetProvider === 'metamail') {
-          const res = await fetch('/api/metamail/create', { method: 'POST' });
+          const res = await fetch('/api/v2/metabox/generate', { method: 'POST' });
           const data = await res.json();
           if (!res.ok || !data.email || !data.authKey) {
             throw new Error(data.error || 'Could not generate Meta.mail address');
           }
           nextBox = { provider: 'metamail', email: data.email, authKey: data.authKey };
         } else if (targetProvider === 'ttmail') {
-          const res = await fetch('/api/ttmail/create', {
+          const res = await fetch('/api/v2/ttbox/generate', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({}),
@@ -270,7 +272,7 @@ export default function App() {
             emailId: data.emailId,
           };
         } else {
-          const res = await fetch('/api/priyo/random', { method: 'POST' });
+          const res = await fetch('/api/v2/priyobox/generate', { method: 'POST' });
           const data = await res.json();
           if (!res.ok || !data.email) {
             throw new Error(data.error || 'Could not generate Priyo Mail address');
@@ -304,7 +306,7 @@ export default function App() {
     try {
       let nextBox: InboxSession;
       if (provider === 'tempmailplus') {
-        const res = await fetch('/api/tempmailplus/create', {
+        const res = await fetch('/api/v2/plusmail/address', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ username: cleanUser, domain: customDomain }),
@@ -315,7 +317,7 @@ export default function App() {
         }
         nextBox = { provider: 'tempmailplus', email: data.email };
       } else {
-        const res = await fetch('/api/priyo/custom', {
+        const res = await fetch('/api/v2/priyobox/custom-address', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ username: cleanUser, domain: customDomain }),
