@@ -386,7 +386,7 @@ export function createApiApp() {
   });
 
   // ==================== 1. TEMPFASTMAIL ROUTES ====================
-  app.post('/api/v2/fastmail/inbox', async (_req: Request, res: Response) => {
+  app.post('/api/v3/tf/create', async (_req: Request, res: Response) => {
     try {
       const upstream = await fetchWithTimeout(`${TEMPFASTMAIL_BASE}/email-box`, {
         method: 'POST',
@@ -410,7 +410,7 @@ export function createApiApp() {
     }
   });
 
-  app.get('/api/v2/fastmail/inbox/:boxUuid/messages', async (req: Request, res: Response) => {
+  app.get('/api/v3/tf/box/:boxUuid/list', async (req: Request, res: Response) => {
     const boxUuid = Array.isArray(req.params.boxUuid) ? req.params.boxUuid[0] : req.params.boxUuid;
     if (!isValidId(boxUuid) || boxUuid.length < 8) {
       res.status(400).json({ error: 'Invalid inbox ID' });
@@ -439,7 +439,7 @@ export function createApiApp() {
     }
   });
 
-  app.get('/api/v2/fastmail/inbox/:boxUuid/message/:emailUuid', async (req: Request, res: Response) => {
+  app.get('/api/v3/tf/box/:boxUuid/item/:emailUuid', async (req: Request, res: Response) => {
     const boxUuid = Array.isArray(req.params.boxUuid) ? req.params.boxUuid[0] : req.params.boxUuid;
     const emailUuid = Array.isArray(req.params.emailUuid) ? req.params.emailUuid[0] : req.params.emailUuid;
 
@@ -476,7 +476,7 @@ export function createApiApp() {
   });
 
   // ==================== 2. TEMPMAIL.PLUS ROUTES ====================
-  app.post('/api/v2/plusmail/address', async (req: Request, res: Response) => {
+  app.post('/api/v3/pm/new', async (req: Request, res: Response) => {
     const { username, domain } = (req.body || {}) as { username?: string; domain?: string };
     const chosenDomain =
       typeof domain === 'string' && TEMPMAIL_PLUS_DOMAINS.has(domain.trim().toLowerCase())
@@ -492,7 +492,7 @@ export function createApiApp() {
     res.json({ email });
   });
 
-  app.get('/api/v2/plusmail/messages', async (req: Request, res: Response) => {
+  app.get('/api/v3/pm/list', async (req: Request, res: Response) => {
     const email = typeof req.query.email === 'string' ? req.query.email.trim() : '';
     if (!isValidEmail(email)) {
       res.status(400).json({ error: 'Invalid email address' });
@@ -548,7 +548,7 @@ export function createApiApp() {
     }
   });
 
-  app.get('/api/v2/plusmail/message/:mailId', async (req: Request, res: Response) => {
+  app.get('/api/v3/pm/item/:mailId', async (req: Request, res: Response) => {
     const mailId = Array.isArray(req.params.mailId) ? req.params.mailId[0] : req.params.mailId;
     const email = typeof req.query.email === 'string' ? req.query.email.trim() : '';
 
@@ -610,7 +610,7 @@ export function createApiApp() {
   });
 
   // ==================== 3. PRIYOMAIL ROUTES ====================
-  app.post('/api/v2/priyobox/generate', async (_req: Request, res: Response) => {
+  app.post('/api/v3/pr/random', async (_req: Request, res: Response) => {
     pruneStalePriyoSessions();
     try {
       const session: PriyoSession = {
@@ -652,7 +652,7 @@ export function createApiApp() {
     }
   });
 
-  app.post('/api/v2/priyobox/custom-address', async (req: Request, res: Response) => {
+  app.post('/api/v3/pr/custom', async (req: Request, res: Response) => {
     pruneStalePriyoSessions();
     const { username, domain } = (req.body || {}) as { username?: string; domain?: string };
     const cleanUser = typeof username === 'string' ? username.trim().toLowerCase() : '';
@@ -704,7 +704,7 @@ export function createApiApp() {
     }
   });
 
-  app.get('/api/v2/priyobox/messages', async (req: Request, res: Response) => {
+  app.get('/api/v3/pr/list', async (req: Request, res: Response) => {
     const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId.trim() : '';
     const email = typeof req.query.email === 'string' ? req.query.email.trim() : '';
 
@@ -772,7 +772,7 @@ export function createApiApp() {
   });
 
   // ==================== 4. META.MAIL ROUTES ====================
-  app.post('/api/v2/metabox/generate', async (_req: Request, res: Response) => {
+  app.post('/api/v3/mm/new', async (_req: Request, res: Response) => {
     try {
       const upstream = await fetchWithTimeout(`${META_MAIL_BASE}/new-email`, {
         method: 'POST',
@@ -796,7 +796,7 @@ export function createApiApp() {
     }
   });
 
-  app.get('/api/v2/metabox/messages', async (req: Request, res: Response) => {
+  app.get('/api/v3/mm/list', async (req: Request, res: Response) => {
     const email = typeof req.query.email === 'string' ? req.query.email.trim() : '';
     const authKey = typeof req.query.authKey === 'string' ? req.query.authKey.trim() : '';
 
@@ -858,7 +858,7 @@ export function createApiApp() {
   });
 
   // ==================== 5. TT.MAIL ROUTES ====================
-  app.post('/api/v2/ttbox/generate', async (req: Request, res: Response) => {
+  app.post('/api/v3/tt/new', async (req: Request, res: Response) => {
     const providedUuid = typeof req.body?.uuid === 'string' ? req.body.uuid.trim() : '';
 
     try {
@@ -919,7 +919,7 @@ export function createApiApp() {
     }
   });
 
-  app.get('/api/v2/ttbox/messages', async (req: Request, res: Response) => {
+  app.get('/api/v3/tt/list', async (req: Request, res: Response) => {
     const uuid = typeof req.query.uuid === 'string' ? req.query.uuid.trim() : '';
     const emailId = typeof req.query.emailId === 'string' ? req.query.emailId.trim() : '';
 
