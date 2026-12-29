@@ -4,6 +4,7 @@ import ApiDocsModal from './components/ApiDocsModal';
 import {
   EmailMessage,
   MailProvider,
+  OFFICIAL_MAIL_DOMAINS,
   PRIYO_DOMAINS,
   RawEmailSummary,
   TEMPMAIL_PLUS_DOMAINS,
@@ -21,6 +22,7 @@ interface InboxSession {
 }
 
 const PROVIDERS: Array<{ id: MailProvider; label: string }> = [
+  { id: 'officialmail', label: 'Official mail' },
   { id: 'tempfastmail', label: 'TempFastMail' },
   { id: 'tempmailplus', label: 'TempMail.Plus' },
   { id: 'priyomail', label: 'Priyo Mail' },
@@ -35,6 +37,7 @@ export default function App() {
   const [provider, setProvider] = useState<MailProvider>(() => {
     const saved = localStorage.getItem(PROVIDER_STORAGE_KEY);
     if (
+      saved === 'officialmail' ||
       saved === 'tempfastmail' ||
       saved === 'tempmailplus' ||
       saved === 'priyomail' ||
@@ -43,7 +46,7 @@ export default function App() {
     ) {
       return saved;
     }
-    return 'tempfastmail';
+    return 'officialmail';
   });
 
   const [box, setBox] = useState<InboxSession | null>(null);
@@ -70,6 +73,7 @@ export default function App() {
   boxRef.current = box;
 
   const domainOptions = useMemo(() => {
+    if (provider === 'officialmail') return OFFICIAL_MAIL_DOMAINS;
     if (provider === 'tempmailplus') return TEMPMAIL_PLUS_DOMAINS;
     if (provider === 'priyomail') return PRIYO_DOMAINS;
     return [] as const;
@@ -98,7 +102,20 @@ export default function App() {
     try {
       let rawList: RawEmailSummary[] = [];
 
-      if (active.provider === 'tempfastmail') {
+      if (active.provider === 'officialmail') {
+        const res = await fetch(
+          `/api/r4/official/inbox?email=${encodeURIComponent(active.email)}`
+        );
+        if (!res.ok) {
+          if (res.status === 401 || res.status === 502 || res.status === 503) {
+            const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+            setError(errJson.error || 'Official mail configuration error');
+          }
+          throw new Error('Failed to refresh inbox');
+        }
+        const data = (await res.json()) as { emails?: RawEmailSummary[] };
+        rawList = Array.isArray(data.emails) ? data.emails : [];
+      } else if (active.provider === 'tempfastmail') {
         if (!active.uuid) return;
         const res = await fetch(
           `/api/r4/fast/inbox/${encodeURIComponent(active.uuid)}`
@@ -228,7 +245,18 @@ export default function App() {
       try {
         let nextBox: InboxSession;
 
-        if (targetProvider === 'tempfastmail') {
+        if (targetProvider === 'officialmail') {
+          const res = await fetch('/api/r4/official/init', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({}),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.email) {
+            throw new Error(data.error || 'Could not generate Official mail address');
+          }
+          nextBox = { provider: 'officialmail', email: data.email };
+        } else if (targetProvider === 'tempfastmail') {
           const res = await fetch('/api/r4/fast/init', { method: 'POST' });
           const data = await res.json();
           if (!res.ok || !data.email || !data.uuid) {
@@ -295,7 +323,13 @@ export default function App() {
   const handleSetCustomEmail = async (e: FormEvent) => {
     e.preventDefault();
     const cleanUser = customUsername.trim().toLowerCase();
-    if (!cleanUser || !customDomain || (provider !== 'tempmailplus' && provider !== 'priyomail')) return;
+    if (
+      !cleanUser ||
+      !customDomain ||
+      (provider !== 'officialmail' && provider !== 'tempmailplus' && provider !== 'priyomail')
+    ) {
+      return;
+    }
 
     setIsCreatingBox(true);
     setError(null);
@@ -305,7 +339,18 @@ export default function App() {
 
     try {
       let nextBox: InboxSession;
-      if (provider === 'tempmailplus') {
+      if (provider === 'officialmail') {
+        const res = await fetch('/api/r4/official/init', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: cleanUser }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.email) {
+          throw new Error(data.error || 'Invalid username');
+        }
+        nextBox = { provider: 'officialmail', email: data.email };
+      } else if (provider === 'tempmailplus') {
         const res = await fetch('/api/r4/plus/init', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -346,7 +391,9 @@ export default function App() {
     setShowCustomForm(false);
     setSearchQuery('');
 
-    if (provider === 'tempmailplus') {
+    if (provider === 'officialmail') {
+      setCustomDomain(OFFICIAL_MAIL_DOMAINS[0]);
+    } else if (provider === 'tempmailplus') {
       setCustomDomain(TEMPMAIL_PLUS_DOMAINS[0]);
     } else if (provider === 'priyomail') {
       setCustomDomain(PRIYO_DOMAINS[0]);
@@ -543,7 +590,7 @@ export default function App() {
                 )}
               </button>
 
-              {(provider === 'tempmailplus' || provider === 'priyomail') && (
+              {(provider === 'officialmail' || provider === 'tempmailplus' || provider === 'priyomail') && (
                 <button
                   type="button"
                   disabled={isCreatingBox}
@@ -571,8 +618,9 @@ export default function App() {
             </div>
           </div>
 
-          {/* Custom Username + Domain Form (TempMail.Plus & Priyo Mail) */}
-          {showCustomForm && (provider === 'tempmailplus' || provider === 'priyomail') && (
+          {/* Custom Username + Domain Form (Official mail, TempMail.Plus & Priyo Mail) */}
+          {showCustomForm &&
+            (provider === 'officialmail' || provider === 'tempmailplus' || provider === 'priyomail') && (
             <form
               onSubmit={handleSetCustomEmail}
               className="pt-4 border-t border-slate-200 flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5"

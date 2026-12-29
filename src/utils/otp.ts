@@ -1,4 +1,12 @@
-export type MailProvider = 'tempfastmail' | 'tempmailplus' | 'priyomail' | 'metamail' | 'ttmail';
+export type MailProvider =
+  | 'officialmail'
+  | 'tempfastmail'
+  | 'tempmailplus'
+  | 'priyomail'
+  | 'metamail'
+  | 'ttmail';
+
+export const OFFICIAL_MAIL_DOMAINS = ['smartearningz.lat'] as const;
 
 export const TEMPMAIL_PLUS_DOMAINS = [
   'mailto.plus',

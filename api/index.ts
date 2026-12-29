@@ -54,6 +54,12 @@ const TT_MAIL_HEADERS: Record<string, string> = {
   'Accept-Language': 'en-US,en;q=0.9',
 };
 
+// ==================== OFFICIAL MAIL CONFIG ====================
+const OFFICIAL_MAIL_DOMAIN = 'smartearningz.lat';
+const OFFICIAL_MAIL_WORKER_URL = (
+  process.env.OFFICIAL_MAIL_WORKER_URL || 'https://smartmail-worker.numgolivebot.workers.dev'
+).replace(/\/+$/, '');
+
 interface PriyoSession {
   cookies: Map<string, string>;
   csrf: string;
@@ -983,6 +989,105 @@ export function createApiApp() {
       res.json({ emails });
     } catch {
       res.status(502).json({ error: 'Unable to fetch TT.MAIL inbox' });
+    }
+  });
+
+  // ==================== 6. OFFICIAL MAIL ROUTES (smartearningz.lat) ====================
+  app.post('/api/r4/official/init', async (req: Request, res: Response) => {
+    const { username } = (req.body || {}) as { username?: string };
+    let cleanUser = '';
+
+    if (typeof username === 'string' && username.trim()) {
+      const candidate = username.trim().toLowerCase();
+      if (!USERNAME_PATTERN.test(candidate)) {
+        res.status(400).json({ error: 'Invalid username' });
+        return;
+      }
+      cleanUser = candidate;
+    } else {
+      cleanUser = `mail${crypto.randomBytes(4).toString('hex')}`;
+    }
+
+    res.json({ email: `${cleanUser}@${OFFICIAL_MAIL_DOMAIN}` });
+  });
+
+  app.get('/api/r4/official/inbox', async (req: Request, res: Response) => {
+    const email = typeof req.query.email === 'string' ? req.query.email.trim().toLowerCase() : '';
+    if (!isValidEmail(email) || !email.endsWith(`@${OFFICIAL_MAIL_DOMAIN}`)) {
+      res.status(400).json({ error: 'Invalid Official mail address' });
+      return;
+    }
+
+    const secret = (process.env.OFFICIAL_MAIL_SECRET || '').replace(/[\r\n\t ]+/g, '');
+    if (!secret) {
+      res.status(503).json({ error: 'OFFICIAL_MAIL_SECRET is not configured on the server' });
+      return;
+    }
+
+    const rawWorkerUrl = (process.env.OFFICIAL_MAIL_WORKER_URL || '').trim().replace(/\/+$/, '');
+    const workerUrl = /^https?:\/\/[a-z0-9.-]+/i.test(rawWorkerUrl)
+      ? rawWorkerUrl
+      : 'https://smartmail-worker.numgolivebot.workers.dev';
+
+    try {
+      const upstream = await fetchWithTimeout(
+        `${workerUrl}/?email=${encodeURIComponent(email)}`,
+        {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            'x-mail-secret': secret,
+          },
+        }
+      );
+
+      if (!upstream.ok) {
+        res.status(upstream.status).json({
+          error:
+            upstream.status === 401
+              ? 'Official mail secret does not match Cloudflare Worker'
+              : 'Failed to fetch Official mail inbox',
+        });
+        return;
+      }
+
+      const data = (await upstream.json()) as { emails?: Array<Record<string, unknown>> };
+      const rawList = Array.isArray(data?.emails) ? data.emails : [];
+
+      const emails = rawList.map((m, idx) => {
+        const sender = String(m.sender || m.from || 'Unknown Sender').trim();
+        const subject = String(m.subject || 'No Subject').trim();
+        const rawText = typeof m.text === 'string' ? m.text : '';
+        const rawHtml = typeof m.html === 'string' ? m.html : '';
+        const plainFromText = rawText
+          ? HTML_TAG_PATTERN.test(rawText)
+            ? stripTags(rawText)
+            : rawText
+          : '';
+        const plainFromHtml = rawHtml ? stripTags(rawHtml) : '';
+        const plainBody = plainFromText || plainFromHtml;
+
+        const otp =
+          extractOtpServer(`${subject}\n${plainBody}`) ||
+          (plainFromHtml ? extractOtpServer(`${subject}\n${plainFromHtml}`) : null);
+
+        return {
+          id: String(m.id ?? `${idx}`),
+          sender,
+          subject,
+          text: plainFromText || plainFromHtml,
+          html: rawHtml,
+          created_at: String(m.created_at || ''),
+          otp,
+          otpLabel: detectOtpLabelServer(sender, subject, plainBody),
+        };
+      });
+
+      res.json({ emails });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unknown error';
+      console.error('Official mail upstream error:', msg);
+      res.status(502).json({ error: `Unable to fetch Official mail inbox (${msg})` });
     }
   });
 

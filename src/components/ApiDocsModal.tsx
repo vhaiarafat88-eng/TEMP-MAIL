@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Check, Copy, X } from 'lucide-react';
-import { PRIYO_DOMAINS, TEMPMAIL_PLUS_DOMAINS } from '../utils/otp';
+import { OFFICIAL_MAIL_DOMAINS, PRIYO_DOMAINS, TEMPMAIL_PLUS_DOMAINS } from '../utils/otp';
 
 interface ApiDocsModalProps {
   isOpen: boolean;
@@ -13,6 +13,32 @@ export const FULL_API_DOCS_TEXT = `=============================================
 TEMPMAIL OTP API DOCUMENTATION
 Base URL: ${BASE_URL}
 ============================================================
+
+0. OFFICIAL MAIL PROVIDER (${OFFICIAL_MAIL_DOMAINS[0]})
+------------------------------------------------------------
+- Create Random or Custom Email:
+  POST ${BASE_URL}/api/r4/official/init
+  Body (optional): { "username": "myname" }
+  Response: { "email": "myname@${OFFICIAL_MAIL_DOMAINS[0]}" }
+
+- Fetch Inbox + OTP + Type:
+  GET ${BASE_URL}/api/r4/official/inbox?email=myname@${OFFICIAL_MAIL_DOMAINS[0]}
+  Response:
+  {
+    "emails": [
+      {
+        "id": "uuid",
+        "sender": "Meta <security@account.meta.com>",
+        "subject": "Confirm your email address for your new Meta account",
+        "text": "...",
+        "html": "...",
+        "created_at": "2026-12-29T...",
+        "otp": "393422",
+        "otpLabel": "Meta Registration OTP"
+      }
+    ]
+  }
+
 
 1. TEMPFASTMAIL PROVIDER
 ------------------------------------------------------------
@@ -172,7 +198,9 @@ import requests
 
 BASE = "${BASE_URL}"
 
-def create_inbox(provider="tempfastmail"):
+def create_inbox(provider="officialmail"):
+    if provider == "officialmail":
+        return requests.post(f"{BASE}/api/r4/official/init", json={}, timeout=15).json()
     if provider == "tempfastmail":
         return requests.post(f"{BASE}/api/r4/fast/init", timeout=15).json()
     if provider == "tempmailplus":
@@ -186,7 +214,12 @@ def create_inbox(provider="tempfastmail"):
 def poll_otp(provider, box, timeout_sec=60):
     end = time.time() + timeout_sec
     while time.time() < end:
-        if provider == "tempfastmail":
+        if provider == "officialmail":
+            mails = requests.get(f"{BASE}/api/r4/official/inbox", params={"email": box["email"]}, timeout=15).json().get("emails", [])
+            for m in mails:
+                if m.get("otp"):
+                    return m["otp"], m.get("otpLabel", "OTP Code")
+        elif provider == "tempfastmail":
             mails = requests.get(f"{BASE}/api/r4/fast/inbox/{box['uuid']}", timeout=15).json().get("emails", [])
             for m in mails:
                 mid = m.get("uuid") or m.get("id")
@@ -218,9 +251,9 @@ def poll_otp(provider, box, timeout_sec=60):
     return None, None
 
 # Example Usage:
-# box = create_inbox("ttmail")  # or "tempfastmail" / "tempmailplus" / "priyomail" / "metamail"
+# box = create_inbox("officialmail")  # or "tempfastmail" / "tempmailplus" / "priyomail" / "metamail" / "ttmail"
 # print("Email:", box["email"])
-# otp, otp_type = poll_otp("ttmail", box)
+# otp, otp_type = poll_otp("officialmail", box)
 # print(f"{otp_type}: {otp}")  # e.g. Meta Registration OTP: 463745 | Meta Reset OTP: 59670380
 `;
 
