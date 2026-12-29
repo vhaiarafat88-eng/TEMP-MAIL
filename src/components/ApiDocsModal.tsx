@@ -17,15 +17,15 @@ Base URL: ${BASE_URL}
 1. TEMPFASTMAIL PROVIDER
 ------------------------------------------------------------
 - Create Random Inbox:
-  POST ${BASE_URL}/api/v3/tf/create
+  POST ${BASE_URL}/api/r4/fast/init
   Response: { "email": "user@domain", "uuid": "box-uuid" }
 
 - List Messages:
-  GET ${BASE_URL}/api/v3/tf/box/{uuid}/list
+  GET ${BASE_URL}/api/r4/fast/inbox/{uuid}
   Response: { "emails": [ { "uuid": "...", "sender": "...", "subject": "..." } ] }
 
 - Get Email Detail + OTP + Type:
-  GET ${BASE_URL}/api/v3/tf/box/{uuid}/item/{emailUuid}
+  GET ${BASE_URL}/api/r4/fast/inbox/{uuid}/msg/{emailUuid}
   Response:
   {
     "uuid": "...",
@@ -43,16 +43,16 @@ Base URL: ${BASE_URL}
   ${TEMPMAIL_PLUS_DOMAINS.join(', ')}
 
 - Create Random or Custom Email:
-  POST ${BASE_URL}/api/v3/pm/new
+  POST ${BASE_URL}/api/r4/plus/init
   Body (optional): { "username": "myname", "domain": "mailto.plus" }
   Response: { "email": "myname@mailto.plus" }
 
 - List Messages:
-  GET ${BASE_URL}/api/v3/pm/list?email=myname@mailto.plus
+  GET ${BASE_URL}/api/r4/plus/inbox?email=myname@mailto.plus
   Response: { "emails": [ { "id": "123", "sender": "...", "subject": "...", "created_at": "..." } ] }
 
 - Get Email Detail + OTP + Type:
-  GET ${BASE_URL}/api/v3/pm/item/{mailId}?email=myname@mailto.plus
+  GET ${BASE_URL}/api/r4/plus/msg/{mailId}?email=myname@mailto.plus
   Response:
   {
     "id": "123",
@@ -71,16 +71,16 @@ Base URL: ${BASE_URL}
   ${PRIYO_DOMAINS.join(', ')}
 
 - Create Random Email:
-  POST ${BASE_URL}/api/v3/pr/random
+  POST ${BASE_URL}/api/r4/priyo/init
   Response: { "email": "user@priyomail.us", "sessionId": "session-uuid" }
 
 - Create Custom Email:
-  POST ${BASE_URL}/api/v3/pr/custom
+  POST ${BASE_URL}/api/r4/priyo/custom-init
   Body: { "username": "myname", "domain": "priyomail.org" }
   Response: { "email": "myname@priyomail.org", "sessionId": "session-uuid" }
 
 - Fetch Inbox + OTP + Type (all messages include otp & otpLabel):
-  GET ${BASE_URL}/api/v3/pr/list?sessionId={sessionId}&email=myname@priyomail.org
+  GET ${BASE_URL}/api/r4/priyo/inbox?sessionId={sessionId}&email=myname@priyomail.org
   Response:
   {
     "emails": [
@@ -101,11 +101,11 @@ Base URL: ${BASE_URL}
 4. META.MAIL PROVIDER
 ------------------------------------------------------------
 - Create Random Email:
-  POST ${BASE_URL}/api/v3/mm/new
+  POST ${BASE_URL}/api/r4/meta/init
   Response: { "email": "eunbzual@clearbeam.pro", "authKey": "29ecd701bedfa65ba7427fbabd17097d" }
 
 - Fetch Inbox + OTP + Type:
-  GET ${BASE_URL}/api/v3/mm/list?email=eunbzual@clearbeam.pro&authKey={authKey}
+  GET ${BASE_URL}/api/r4/meta/inbox?email=eunbzual@clearbeam.pro&authKey={authKey}
   Response:
   {
     "emails": [
@@ -126,12 +126,12 @@ Base URL: ${BASE_URL}
 5. TT.MAIL PROVIDER
 ------------------------------------------------------------
 - Create Random Email:
-  POST ${BASE_URL}/api/v3/tt/new
+  POST ${BASE_URL}/api/r4/ttm/init
   Body (optional): { "uuid": "existing-client-uuid" }
   Response: { "email": "kifidagi@vgmale.com", "uuid": "client-uuid", "emailId": "22068180" }
 
 - Fetch Inbox + OTP + Type:
-  GET ${BASE_URL}/api/v3/tt/list?uuid={uuid}&emailId={emailId}
+  GET ${BASE_URL}/api/r4/ttm/inbox?uuid={uuid}&emailId={emailId}
   Response:
   {
     "emails": [
@@ -174,43 +174,43 @@ BASE = "${BASE_URL}"
 
 def create_inbox(provider="tempfastmail"):
     if provider == "tempfastmail":
-        return requests.post(f"{BASE}/api/v3/tf/create", timeout=15).json()
+        return requests.post(f"{BASE}/api/r4/fast/init", timeout=15).json()
     if provider == "tempmailplus":
-        return requests.post(f"{BASE}/api/v3/pm/new", json={"domain": "mailto.plus"}, timeout=15).json()
+        return requests.post(f"{BASE}/api/r4/plus/init", json={"domain": "mailto.plus"}, timeout=15).json()
     if provider == "metamail":
-        return requests.post(f"{BASE}/api/v3/mm/new", timeout=15).json()
+        return requests.post(f"{BASE}/api/r4/meta/init", timeout=15).json()
     if provider == "ttmail":
-        return requests.post(f"{BASE}/api/v3/tt/new", json={}, timeout=15).json()
-    return requests.post(f"{BASE}/api/v3/pr/random", timeout=15).json()
+        return requests.post(f"{BASE}/api/r4/ttm/init", json={}, timeout=15).json()
+    return requests.post(f"{BASE}/api/r4/priyo/init", timeout=15).json()
 
 def poll_otp(provider, box, timeout_sec=60):
     end = time.time() + timeout_sec
     while time.time() < end:
         if provider == "tempfastmail":
-            mails = requests.get(f"{BASE}/api/v3/tf/box/{box['uuid']}/list", timeout=15).json().get("emails", [])
+            mails = requests.get(f"{BASE}/api/r4/fast/inbox/{box['uuid']}", timeout=15).json().get("emails", [])
             for m in mails:
                 mid = m.get("uuid") or m.get("id")
-                detail = requests.get(f"{BASE}/api/v3/tf/box/{box['uuid']}/item/{mid}", timeout=15).json()
+                detail = requests.get(f"{BASE}/api/r4/fast/inbox/{box['uuid']}/msg/{mid}", timeout=15).json()
                 if detail.get("otp"):
                     return detail["otp"], detail.get("otpLabel", "OTP Code")
         elif provider == "tempmailplus":
-            mails = requests.get(f"{BASE}/api/v3/pm/list", params={"email": box["email"]}, timeout=15).json().get("emails", [])
+            mails = requests.get(f"{BASE}/api/r4/plus/inbox", params={"email": box["email"]}, timeout=15).json().get("emails", [])
             for m in mails:
-                detail = requests.get(f"{BASE}/api/v3/pm/item/{m['id']}", params={"email": box["email"]}, timeout=15).json()
+                detail = requests.get(f"{BASE}/api/r4/plus/msg/{m['id']}", params={"email": box["email"]}, timeout=15).json()
                 if detail.get("otp"):
                     return detail["otp"], detail.get("otpLabel", "OTP Code")
         elif provider == "metamail":
-            mails = requests.get(f"{BASE}/api/v3/mm/list", params={"email": box["email"], "authKey": box["authKey"]}, timeout=15).json().get("emails", [])
+            mails = requests.get(f"{BASE}/api/r4/meta/inbox", params={"email": box["email"], "authKey": box["authKey"]}, timeout=15).json().get("emails", [])
             for m in mails:
                 if m.get("otp"):
                     return m["otp"], m.get("otpLabel", "OTP Code")
         elif provider == "ttmail":
-            mails = requests.get(f"{BASE}/api/v3/tt/list", params={"uuid": box["uuid"], "emailId": box["emailId"]}, timeout=15).json().get("emails", [])
+            mails = requests.get(f"{BASE}/api/r4/ttm/inbox", params={"uuid": box["uuid"], "emailId": box["emailId"]}, timeout=15).json().get("emails", [])
             for m in mails:
                 if m.get("otp"):
                     return m["otp"], m.get("otpLabel", "OTP Code")
         elif provider == "priyomail":
-            mails = requests.get(f"{BASE}/api/v3/pr/list", params={"sessionId": box.get("sessionId", ""), "email": box["email"]}, timeout=15).json().get("emails", [])
+            mails = requests.get(f"{BASE}/api/r4/priyo/inbox", params={"sessionId": box.get("sessionId", ""), "email": box["email"]}, timeout=15).json().get("emails", [])
             for m in mails:
                 if m.get("otp"):
                     return m["otp"], m.get("otpLabel", "OTP Code")
