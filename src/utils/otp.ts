@@ -1,5 +1,6 @@
 export type MailProvider =
   | 'officialmail'
+  | 'tempmailgg'
   | 'tempfastmail'
   | 'tempmailplus'
   | 'priyomail'
@@ -7,6 +8,8 @@ export type MailProvider =
   | 'ttmail';
 
 export const OFFICIAL_MAIL_DOMAINS = ['smartearningz.lat'] as const;
+
+export const TEMPMAIL_GG_DOMAINS = ['topa.edu.pl'] as const;
 
 export const TEMPMAIL_PLUS_DOMAINS = [
   'mailto.plus',

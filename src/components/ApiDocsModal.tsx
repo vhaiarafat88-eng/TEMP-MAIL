@@ -1,6 +1,11 @@
 import { useState } from 'react';
 import { Check, Copy, X } from 'lucide-react';
-import { OFFICIAL_MAIL_DOMAINS, PRIYO_DOMAINS, TEMPMAIL_PLUS_DOMAINS } from '../utils/otp';
+import {
+  OFFICIAL_MAIL_DOMAINS,
+  PRIYO_DOMAINS,
+  TEMPMAIL_GG_DOMAINS,
+  TEMPMAIL_PLUS_DOMAINS,
+} from '../utils/otp';
 
 interface ApiDocsModalProps {
   isOpen: boolean;
@@ -175,6 +180,60 @@ Base URL: ${BASE_URL}
   }
 
 
+5B. EDU.MAIL PROVIDER (Proxy on Init, Direct on OTP Poll)
+------------------------------------------------------------
+- Domain:
+  ${TEMPMAIL_GG_DOMAINS.join(', ')}
+
+- Supported Proxy Protocols:
+  socks5 (default), http, https
+
+- Create Email with Fresh Cookie via Proxy (Proxy auto-closes after generation):
+  POST ${BASE_URL}/api/r4/gg/init
+  Body:
+  {
+    "proxy": {
+      "protocol": "socks5",
+      "server": "host",
+      "port": "1080",
+      "username": "user",
+      "password": "pass"
+    }
+  }
+  Response (200): { "email": "abc@${TEMPMAIL_GG_DOMAINS[0]}", "sessionId": "uuid", "sessionState": "...", "proxyClosed": true }
+
+- Fetch Inbox + OTP + Type (Direct without proxy):
+  GET ${BASE_URL}/api/r4/gg/inbox?sessionId={sessionId}&sessionState={sessionState}
+  Response (200):
+  {
+    "emails": [
+      {
+        "id": "17963425",
+        "sender": "security@account.meta.com",
+        "subject": "Confirm your email address for your new Meta account",
+        "text": "...",
+        "html": "...",
+        "created_at": "Jan 01, 2027 07:49",
+        "otp": "580516",
+        "otpLabel": "Meta Registration OTP"
+      }
+    ],
+    "sessionState": "..."
+  }
+
+- Error Responses (Problem / Troubleshooting):
+  - 429: Proxy IP reached Edu.mail rate limit (5/5). Change/rotate proxy IP and retry /api/r4/gg/init.
+  - 400 / 401: Edu.mail session or cookie expired. Call /api/r4/gg/init again with proxy for a fresh cookie.
+  - 502: Invalid/private proxy host, dead proxy, or upstream connection timeout.
+
+
+5C. CLIENT IP CHECK
+------------------------------------------------------------
+- Get Current Public IP:
+  GET ${BASE_URL}/api/r4/my-ip
+  Response (200): { "ip": "203.0.113.45" }
+
+
 6. OTP & TYPE DETECTION (otpLabel)
 ------------------------------------------------------------
 All detail/inbox endpoints automatically extract "otp" (4-8 digits) and "otpLabel":
@@ -198,9 +257,12 @@ import requests
 
 BASE = "${BASE_URL}"
 
-def create_inbox(provider="officialmail"):
+def create_inbox(provider="officialmail", proxy=None):
     if provider == "officialmail":
         return requests.post(f"{BASE}/api/r4/official/init", json={}, timeout=15).json()
+    if provider == "edumail":
+        # proxy = {"protocol": "socks5", "server": "host", "port": "1080", "username": "user", "password": "pass"}
+        return requests.post(f"{BASE}/api/r4/gg/init", json={"proxy": proxy}, timeout=20).json()
     if provider == "tempfastmail":
         return requests.post(f"{BASE}/api/r4/fast/init", timeout=15).json()
     if provider == "tempmailplus":
@@ -217,6 +279,17 @@ def poll_otp(provider, box, timeout_sec=60):
         if provider == "officialmail":
             mails = requests.get(f"{BASE}/api/r4/official/inbox", params={"email": box["email"]}, timeout=15).json().get("emails", [])
             for m in mails:
+                if m.get("otp"):
+                    return m["otp"], m.get("otpLabel", "OTP Code")
+        elif provider == "edumail":
+            data = requests.get(
+                f"{BASE}/api/r4/gg/inbox",
+                params={"sessionId": box.get("sessionId", ""), "sessionState": box.get("sessionState", "")},
+                timeout=15,
+            ).json()
+            if data.get("sessionState"):
+                box["sessionState"] = data["sessionState"]
+            for m in data.get("emails", []):
                 if m.get("otp"):
                     return m["otp"], m.get("otpLabel", "OTP Code")
         elif provider == "tempfastmail":
@@ -251,7 +324,7 @@ def poll_otp(provider, box, timeout_sec=60):
     return None, None
 
 # Example Usage:
-# box = create_inbox("officialmail")  # or "tempfastmail" / "tempmailplus" / "priyomail" / "metamail" / "ttmail"
+# box = create_inbox("officialmail")  # or "edumail" / "tempfastmail" / "tempmailplus" / "priyomail" / "metamail" / "ttmail"
 # print("Email:", box["email"])
 # otp, otp_type = poll_otp("officialmail", box)
 # print(f"{otp_type}: {otp}")  # e.g. Meta Registration OTP: 463745 | Meta Reset OTP: 59670380

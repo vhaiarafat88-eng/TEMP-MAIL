@@ -17,12 +17,14 @@ interface InboxSession {
   email: string;
   uuid?: string;
   sessionId?: string;
+  sessionState?: string;
   authKey?: string;
   emailId?: string;
 }
 
 const PROVIDERS: Array<{ id: MailProvider; label: string }> = [
   { id: 'officialmail', label: 'Official mail' },
+  { id: 'tempmailgg', label: 'Edu.mail' },
   { id: 'tempfastmail', label: 'TempFastMail' },
   { id: 'tempmailplus', label: 'TempMail.Plus' },
   { id: 'priyomail', label: 'Priyo Mail' },
@@ -31,13 +33,34 @@ const PROVIDERS: Array<{ id: MailProvider; label: string }> = [
 ];
 
 const PROVIDER_STORAGE_KEY = 'tempmail_active_provider';
+const GG_PROXY_STORAGE_KEY = 'tempmail_gg_proxy_config';
 const boxStorageKey = (provider: MailProvider) => `tempmail_box_${provider}`;
+
+type ProxyProtocol = 'socks5' | 'http' | 'https';
+
+interface SavedGgProxy {
+  protocol?: string;
+  server?: string;
+  port?: string;
+  username?: string;
+  password?: string;
+}
+
+function loadSavedGgProxy(): SavedGgProxy {
+  try {
+    const raw = JSON.parse(localStorage.getItem(GG_PROXY_STORAGE_KEY) || '{}') as SavedGgProxy;
+    return raw && typeof raw === 'object' ? raw : {};
+  } catch {
+    return {};
+  }
+}
 
 export default function App() {
   const [provider, setProvider] = useState<MailProvider>(() => {
     const saved = localStorage.getItem(PROVIDER_STORAGE_KEY);
     if (
       saved === 'officialmail' ||
+      saved === 'tempmailgg' ||
       saved === 'tempfastmail' ||
       saved === 'tempmailplus' ||
       saved === 'priyomail' ||
@@ -64,13 +87,57 @@ export default function App() {
   const [customUsername, setCustomUsername] = useState<string>('');
   const [customDomain, setCustomDomain] = useState<string>(TEMPMAIL_PLUS_DOMAINS[0]);
 
+  const initialGgProxy = useMemo(() => loadSavedGgProxy(), []);
+  const [ggProxyProtocol, setGgProxyProtocol] = useState<ProxyProtocol>(() => {
+    if (initialGgProxy.protocol === 'http' || initialGgProxy.protocol === 'https') {
+      return initialGgProxy.protocol;
+    }
+    return 'socks5';
+  });
+  const [ggProxyServer, setGgProxyServer] = useState<string>(() =>
+    typeof initialGgProxy.server === 'string' ? initialGgProxy.server : ''
+  );
+  const [ggProxyPort, setGgProxyPort] = useState<string>(() =>
+    typeof initialGgProxy.port === 'string' ? initialGgProxy.port : ''
+  );
+  const [ggProxyUsername, setGgProxyUsername] = useState<string>(() =>
+    typeof initialGgProxy.username === 'string' ? initialGgProxy.username : ''
+  );
+  const [ggProxyPassword, setGgProxyPassword] = useState<string>(() =>
+    typeof initialGgProxy.password === 'string' ? initialGgProxy.password : ''
+  );
+  const [ggProxySaved, setGgProxySaved] = useState<boolean>(
+    () => Boolean(initialGgProxy.server && initialGgProxy.port)
+  );
+  const [ggProxyStatus, setGgProxyStatus] = useState<string>(() =>
+    initialGgProxy.server && initialGgProxy.port ? 'Saved' : 'Not Saved'
+  );
+
   const [copiedEmail, setCopiedEmail] = useState<boolean>(false);
+  const [copiedIp, setCopiedIp] = useState<boolean>(false);
   const [copiedOtpId, setCopiedOtpId] = useState<string | null>(null);
+  const [myIp, setMyIp] = useState<string>('');
   const [showApiDocs, setShowApiDocs] = useState<boolean>(false);
 
   const detailCacheRef = useRef<Map<string, EmailMessage>>(new Map());
   const boxRef = useRef<InboxSession | null>(null);
   boxRef.current = box;
+  const ggProxyRef = useRef({
+    protocol: ggProxyProtocol,
+    server: ggProxyServer,
+    port: ggProxyPort,
+    username: ggProxyUsername,
+    password: ggProxyPassword,
+    saved: ggProxySaved,
+  });
+  ggProxyRef.current = {
+    protocol: ggProxyProtocol,
+    server: ggProxyServer,
+    port: ggProxyPort,
+    username: ggProxyUsername,
+    password: ggProxyPassword,
+    saved: ggProxySaved,
+  };
 
   const domainOptions = useMemo(() => {
     if (provider === 'officialmail') return OFFICIAL_MAIL_DOMAINS;
@@ -79,12 +146,15 @@ export default function App() {
     return [] as const;
   }, [provider]);
 
-  const copyText = useCallback(async (value: string, type: 'email' | string) => {
+  const copyText = useCallback(async (value: string, type: 'email' | 'ip' | string) => {
     try {
       await navigator.clipboard.writeText(value);
       if (type === 'email') {
         setCopiedEmail(true);
         setTimeout(() => setCopiedEmail(false), 1500);
+      } else if (type === 'ip') {
+        setCopiedIp(true);
+        setTimeout(() => setCopiedIp(false), 1500);
       } else {
         setCopiedOtpId(type);
         setTimeout(() => setCopiedOtpId((curr) => (curr === type ? null : curr)), 1500);
@@ -93,6 +163,49 @@ export default function App() {
       // Clipboard API unavailable
     }
   }, []);
+
+  const fetchMyIp = useCallback(async () => {
+    const isLoopbackOrPrivate = (ip: string) =>
+      ip === '127.0.0.1' ||
+      ip === '::1' ||
+      ip.startsWith('10.') ||
+      ip.startsWith('192.168.') ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(ip);
+
+    const isValidIpText = (ip: string) =>
+      /^(?:\d{1,3}\.){3}\d{1,3}$/.test(ip) || /^[0-9a-fA-F:]{2,45}$/.test(ip);
+
+    try {
+      const res = await fetch('/api/r4/my-ip', { cache: 'no-store' });
+      if (res.ok) {
+        const data = (await res.json()) as { ip?: string };
+        const ip = typeof data.ip === 'string' ? data.ip.trim() : '';
+        if (ip && isValidIpText(ip) && !isLoopbackOrPrivate(ip)) {
+          setMyIp(ip);
+          return;
+        }
+      }
+    } catch {
+      // Fall back to external IP check if local endpoint is unreachable
+    }
+
+    try {
+      const res = await fetch('https://api.ipify.org?format=json', { cache: 'no-store' });
+      if (res.ok) {
+        const data = (await res.json()) as { ip?: string };
+        const ip = typeof data.ip === 'string' ? data.ip.trim() : '';
+        if (ip && isValidIpText(ip)) {
+          setMyIp(ip);
+        }
+      }
+    } catch {
+      // Ignore network errors
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchMyIp();
+  }, [fetchMyIp]);
 
   const pollInbox = useCallback(async (targetBox?: InboxSession) => {
     const active = targetBox || boxRef.current;
@@ -114,6 +227,38 @@ export default function App() {
           throw new Error('Failed to refresh inbox');
         }
         const data = (await res.json()) as { emails?: RawEmailSummary[] };
+        rawList = Array.isArray(data.emails) ? data.emails : [];
+      } else if (active.provider === 'tempmailgg') {
+        if (!active.sessionId && !active.sessionState) return;
+        const prefix = `tempmailgg:${active.email}:`;
+        const knownIds = Array.from(detailCacheRef.current.keys())
+          .filter((k) => k.startsWith(prefix))
+          .map((k) => k.slice(prefix.length));
+        const params = new URLSearchParams();
+        if (active.sessionId) params.set('sessionId', active.sessionId);
+        if (active.sessionState) params.set('sessionState', active.sessionState);
+        if (knownIds.length > 0) params.set('knownIds', knownIds.join(','));
+
+        const res = await fetch(`/api/r4/gg/inbox?${params.toString()}`, { cache: 'no-store' });
+        if (!res.ok) {
+          if (res.status === 400 || res.status === 401) {
+            const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+            setError(errJson.error || 'Edu.mail session expired. Click New Email with proxy.');
+          }
+          throw new Error('Failed to refresh inbox');
+        }
+        const data = (await res.json()) as {
+          emails?: RawEmailSummary[];
+          sessionState?: string;
+        };
+        if (data.sessionState && boxRef.current?.provider === 'tempmailgg' && boxRef.current?.email === active.email) {
+          boxRef.current.sessionState = data.sessionState;
+          try {
+            localStorage.setItem(boxStorageKey('tempmailgg'), JSON.stringify(boxRef.current));
+          } catch {
+            // Ignore storage quota errors
+          }
+        }
         rawList = Array.isArray(data.emails) ? data.emails : [];
       } else if (active.provider === 'tempfastmail') {
         if (!active.uuid) return;
@@ -256,6 +401,38 @@ export default function App() {
             throw new Error(data.error || 'Could not generate Official mail address');
           }
           nextBox = { provider: 'officialmail', email: data.email };
+        } else if (targetProvider === 'tempmailgg') {
+          const p = ggProxyRef.current;
+          if (!p.saved || !p.server.trim() || !p.port.trim()) {
+            throw new Error('Save proxy first (Server, Port, Username, Password)');
+          }
+
+          setGgProxyStatus('Connecting...');
+          const res = await fetch('/api/r4/gg/init', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              proxy: {
+                protocol: p.protocol,
+                server: p.server.trim(),
+                port: p.port.trim(),
+                username: p.username,
+                password: p.password,
+              },
+            }),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.email) {
+            setGgProxyStatus('Saved');
+            throw new Error(data.error || 'Could not generate Edu.mail address via proxy');
+          }
+          setGgProxyStatus('Saved');
+          nextBox = {
+            provider: 'tempmailgg',
+            email: data.email,
+            sessionId: data.sessionId,
+            sessionState: data.sessionState,
+          };
         } else if (targetProvider === 'tempfastmail') {
           const res = await fetch('/api/r4/fast/init', { method: 'POST' });
           const data = await res.json();
@@ -386,6 +563,75 @@ export default function App() {
     }
   };
 
+  const handleGgServerChange = (rawValue: string) => {
+    const trimmed = rawValue.trim();
+    const urlMatch = trimmed.match(/^(https?|socks5h?|socks4):\/\/(?:([^:@\s]+)(?::([^@\s]*))?@)?([^:\s/]+):(\d{1,5})\/?$/i);
+    if (urlMatch) {
+      const proto = urlMatch[1].toLowerCase();
+      setGgProxyProtocol(proto === 'https' ? 'https' : proto === 'http' ? 'http' : 'socks5');
+      if (urlMatch[2]) setGgProxyUsername(decodeURIComponent(urlMatch[2]));
+      if (urlMatch[3]) setGgProxyPassword(decodeURIComponent(urlMatch[3]));
+      setGgProxyServer(urlMatch[4]);
+      setGgProxyPort(urlMatch[5]);
+      setGgProxySaved(false);
+      setGgProxyStatus('Not Saved');
+      return;
+    }
+
+    const colonParts = trimmed.split(':');
+    if (colonParts.length === 4 && /^\d{1,5}$/.test(colonParts[1])) {
+      setGgProxyServer(colonParts[0]);
+      setGgProxyPort(colonParts[1]);
+      setGgProxyUsername(colonParts[2]);
+      setGgProxyPassword(colonParts[3]);
+      setGgProxySaved(false);
+      setGgProxyStatus('Not Saved');
+      return;
+    }
+    if (colonParts.length === 2 && /^\d{1,5}$/.test(colonParts[1])) {
+      setGgProxyServer(colonParts[0]);
+      setGgProxyPort(colonParts[1]);
+      setGgProxySaved(false);
+      setGgProxyStatus('Not Saved');
+      return;
+    }
+
+    setGgProxyServer(rawValue);
+    if (ggProxySaved) {
+      setGgProxySaved(false);
+      setGgProxyStatus('Not Saved');
+    }
+  };
+
+  const handleSaveGgProxy = (e: FormEvent) => {
+    e.preventDefault();
+    const server = ggProxyServer.trim();
+    const port = ggProxyPort.trim();
+    if (!server || !port) {
+      setError('Enter Proxy Server and Port');
+      return;
+    }
+
+    try {
+      localStorage.setItem(
+        GG_PROXY_STORAGE_KEY,
+        JSON.stringify({
+          protocol: ggProxyProtocol,
+          server,
+          port,
+          username: ggProxyUsername,
+          password: ggProxyPassword,
+        })
+      );
+    } catch {
+      // Ignore storage errors
+    }
+
+    setError(null);
+    setGgProxySaved(true);
+    setGgProxyStatus('Saved');
+  };
+
   useEffect(() => {
     localStorage.setItem(PROVIDER_STORAGE_KEY, provider);
     setShowCustomForm(false);
@@ -416,6 +662,16 @@ export default function App() {
       } catch {
         // Ignore invalid stored session
       }
+    }
+
+    if (provider === 'tempmailgg') {
+      detailCacheRef.current.clear();
+      setMessages([]);
+      setSelectedId(null);
+      setBox(null);
+      setIsCreatingBox(false);
+      setError(null);
+      return;
     }
 
     createNewInbox(provider);
@@ -538,12 +794,25 @@ export default function App() {
               })}
             </div>
 
-            <div className="flex items-center gap-2 text-xs text-slate-500">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
               <span>{autoPoll ? 'Checking every 3s' : 'Auto-refresh paused'}</span>
               <span aria-hidden="true">·</span>
               <span className="tabular-nums">
                 {messages.length} {messages.length === 1 ? 'message' : 'messages'}
               </span>
+              {myIp && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    onClick={() => copyText(myIp, 'ip')}
+                    title="Copy IP"
+                    className="font-mono tabular-nums text-slate-600 hover:text-slate-900 transition-colors duration-150 cursor-pointer"
+                  >
+                    {copiedIp ? 'IP Copied' : `IP: ${myIp}`}
+                  </button>
+                </>
+              )}
             </div>
           </div>
 
@@ -609,7 +878,10 @@ export default function App() {
               <button
                 type="button"
                 disabled={!box || isCreatingBox || isFetching}
-                onClick={() => box && pollInbox(box)}
+                onClick={() => {
+                  fetchMyIp();
+                  if (box) pollInbox(box);
+                }}
                 className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-50 rounded-lg transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <RefreshCw className={`w-4 h-4 ${isFetching ? 'animate-spin' : ''}`} />
@@ -617,6 +889,97 @@ export default function App() {
               </button>
             </div>
           </div>
+
+          {provider === 'tempmailgg' && (
+            <form
+              onSubmit={handleSaveGgProxy}
+              className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg flex flex-col gap-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs">
+                  <span className="font-semibold text-slate-800">Proxy</span>
+                  <span aria-hidden="true" className="text-slate-300">·</span>
+                  <span
+                    className={`font-medium ${
+                      ggProxySaved ? 'text-emerald-700' : 'text-slate-500'
+                    }`}
+                  >
+                    {ggProxyStatus}
+                  </span>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={!ggProxyServer.trim() || !ggProxyPort.trim()}
+                  className="px-3.5 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-md transition-colors duration-150 cursor-pointer"
+                >
+                  Save
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
+                <select
+                  value={ggProxyProtocol}
+                  onChange={(e) => {
+                    setGgProxyProtocol(e.target.value as ProxyProtocol);
+                    setGgProxySaved(false);
+                    setGgProxyStatus('Not Saved');
+                  }}
+                  aria-label="Proxy protocol"
+                  className="px-2.5 py-2 text-xs font-mono bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-slate-400"
+                >
+                  <option value="socks5">SOCKS5</option>
+                  <option value="http">HTTP</option>
+                  <option value="https">HTTPS</option>
+                </select>
+
+                <input
+                  type="text"
+                  value={ggProxyServer}
+                  onChange={(e) => handleGgServerChange(e.target.value)}
+                  placeholder="Server / Host"
+                  className="px-3 py-2 text-xs font-mono bg-white border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-slate-400"
+                />
+
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={ggProxyPort}
+                  onChange={(e) => {
+                    setGgProxyPort(e.target.value);
+                    setGgProxySaved(false);
+                    setGgProxyStatus('Not Saved');
+                  }}
+                  placeholder="Port"
+                  className="px-3 py-2 text-xs font-mono bg-white border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-slate-400"
+                />
+
+                <input
+                  type="text"
+                  value={ggProxyUsername}
+                  onChange={(e) => {
+                    setGgProxyUsername(e.target.value);
+                    setGgProxySaved(false);
+                    setGgProxyStatus('Not Saved');
+                  }}
+                  placeholder="Username"
+                  className="px-3 py-2 text-xs font-mono bg-white border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-slate-400"
+                />
+
+                <input
+                  type="password"
+                  value={ggProxyPassword}
+                  onChange={(e) => {
+                    setGgProxyPassword(e.target.value);
+                    setGgProxySaved(false);
+                    setGgProxyStatus('Not Saved');
+                  }}
+                  placeholder="Password"
+                  className="px-3 py-2 text-xs font-mono bg-white border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-slate-400"
+                />
+              </div>
+            </form>
+          )}
 
           {/* Custom Username + Domain Form (Official mail, TempMail.Plus & Priyo Mail) */}
           {showCustomForm &&

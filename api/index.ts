@@ -1,6 +1,12 @@
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
+import https from 'node:https';
+import net from 'node:net';
+import zlib from 'node:zlib';
+import { HttpsProxyAgent } from 'https-proxy-agent';
+import { SocksProxyAgent } from 'socks-proxy-agent';
 
 // ==================== TEMPFASTMAIL CONFIG ====================
 const TEMPFASTMAIL_BASE = 'https://tempfastmail.com/api';
@@ -59,6 +65,385 @@ const OFFICIAL_MAIL_DOMAIN = 'smartearningz.lat';
 const OFFICIAL_MAIL_WORKER_URL = (
   process.env.OFFICIAL_MAIL_WORKER_URL || 'https://smartmail-worker.numgolivebot.workers.dev'
 ).replace(/\/+$/, '');
+
+// ==================== TEMPMAIL.GG CONFIG ====================
+const TEMPMAIL_GG_HOST = 'temp-mail.gg';
+const TEMPMAIL_GG_ORIGIN = `https://${TEMPMAIL_GG_HOST}`;
+const TEMPMAIL_GG_UA =
+  'Mozilla/5.0 (Linux; Android 16; Infinix X6886 Build/BP2A.250605.031.A3) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.8154.107 Mobile Safari/537.36';
+const TEMPMAIL_GG_DOMAIN = 'topa.edu.pl';
+const TEMPMAIL_GG_DOMAINS = new Set([TEMPMAIL_GG_DOMAIN]);
+
+interface GgEmailItem {
+  id: string;
+  sender: string;
+  subject: string;
+  text: string;
+  html: string;
+  created_at: string;
+  otp: string | null;
+  otpLabel: string;
+}
+
+interface GgSession {
+  email: string;
+  cookies: Record<string, string>;
+  csrf: string;
+  snapshot: string;
+  messages: Map<string, GgEmailItem>;
+  updatedAt: number;
+}
+
+const ggSessions = new Map<string, GgSession>();
+
+function pruneStaleGgSessions() {
+  const cutoff = Date.now() - 2 * 60 * 60 * 1000;
+  for (const [id, session] of ggSessions.entries()) {
+    if (session.updatedAt < cutoff) {
+      ggSessions.delete(id);
+    }
+  }
+}
+
+interface RawProxyInput {
+  protocol?: unknown;
+  server?: unknown;
+  port?: unknown;
+  username?: unknown;
+  password?: unknown;
+}
+
+function isPrivateOrBlockedIp(ip: string): boolean {
+  const cleaned = ip.trim().toLowerCase();
+  if (cleaned.startsWith('::ffff:')) {
+    return isPrivateOrBlockedIp(cleaned.slice(7));
+  }
+  const ipVer = net.isIP(cleaned);
+  if (ipVer === 4) {
+    const parts = cleaned.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n))) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 192 && b === 0) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  if (ipVer === 6) {
+    if (cleaned === '::' || cleaned === '::1') return true;
+    if (cleaned.startsWith('fc') || cleaned.startsWith('fd')) return true;
+    if (cleaned.startsWith('fe8') || cleaned.startsWith('fe9') || cleaned.startsWith('fea') || cleaned.startsWith('feb')) {
+      return true;
+    }
+    if (cleaned.startsWith('ff')) return true;
+    return false;
+  }
+  return true;
+}
+
+async function createEphemeralProxyAgent(rawProxy: RawProxyInput | undefined): Promise<{
+  agent: HttpsProxyAgent<string> | SocksProxyAgent;
+  destroy: () => void;
+}> {
+  if (!rawProxy || typeof rawProxy !== 'object') {
+    throw new Error('Proxy configuration is required');
+  }
+
+  const protoRaw = typeof rawProxy.protocol === 'string' ? rawProxy.protocol.trim().toLowerCase() : 'socks5';
+  const protocol =
+    protoRaw === 'http' || protoRaw === 'https' || protoRaw === 'socks5' || protoRaw === 'socks5h' || protoRaw === 'socks4'
+      ? protoRaw
+      : '';
+  if (!protocol) {
+    throw new Error('Unsupported proxy protocol (use socks5, http, or https)');
+  }
+
+  const server = typeof rawProxy.server === 'string' ? rawProxy.server.trim() : '';
+  if (!server || server.length > 253 || /[\s/@?#:[\]]/.test(server)) {
+    throw new Error('Invalid proxy server host');
+  }
+
+  const lowerHost = server.toLowerCase();
+  if (
+    lowerHost === 'localhost' ||
+    lowerHost.endsWith('.local') ||
+    lowerHost.endsWith('.internal') ||
+    lowerHost.endsWith('.localhost')
+  ) {
+    throw new Error('Private or local proxy hosts are not allowed');
+  }
+
+  const portNum =
+    typeof rawProxy.port === 'number'
+      ? rawProxy.port
+      : typeof rawProxy.port === 'string'
+        ? Number.parseInt(rawProxy.port.trim(), 10)
+        : NaN;
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    throw new Error('Invalid proxy port (1-65535)');
+  }
+
+  if (net.isIP(server)) {
+    if (isPrivateOrBlockedIp(server)) {
+      throw new Error('Private or loopback proxy IPs are not allowed');
+    }
+  } else {
+    let resolved: Array<{ address: string }>;
+    try {
+      resolved = await dns.lookup(server, { all: true });
+    } catch {
+      throw new Error('Unable to resolve proxy server hostname');
+    }
+    if (!resolved.length || resolved.some((entry) => isPrivateOrBlockedIp(entry.address))) {
+      throw new Error('Proxy host resolves to a restricted address');
+    }
+  }
+
+  const username = typeof rawProxy.username === 'string' ? rawProxy.username : '';
+  const password = typeof rawProxy.password === 'string' ? rawProxy.password : '';
+  const authPrefix =
+    username || password ? `${encodeURIComponent(username)}:${encodeURIComponent(password)}@` : '';
+  const formattedHost = net.isIPv6(server) ? `[${server}]` : server;
+  const effectiveProto = protocol === 'socks5' ? 'socks5h' : protocol;
+  const proxyUrl = `${effectiveProto}://${authPrefix}${formattedHost}:${portNum}`;
+
+  const agent =
+    protocol === 'socks5' || protocol === 'socks5h' || protocol === 'socks4'
+      ? new SocksProxyAgent(proxyUrl, { timeout: 15000 })
+      : new HttpsProxyAgent(proxyUrl, { timeout: 15000 });
+
+  return {
+    agent,
+    destroy: () => {
+      try {
+        agent.destroy();
+      } catch {
+        // Ignore cleanup errors
+      }
+    },
+  };
+}
+
+function ggHttpsRequest(
+  urlPath: string,
+  options: {
+    method: 'GET' | 'POST';
+    headers?: Record<string, string>;
+    body?: string;
+    agent?: https.Agent;
+    timeoutMs?: number;
+  }
+): Promise<{
+  status: number;
+  setCookies: string[];
+  bodyText: string;
+}> {
+  return new Promise((resolve, reject) => {
+    const req = https.request(
+      {
+        hostname: TEMPMAIL_GG_HOST,
+        port: 443,
+        path: urlPath,
+        method: options.method,
+        headers: {
+          'User-Agent': TEMPMAIL_GG_UA,
+          'Accept-Encoding': 'gzip, deflate, br',
+          'accept-language': 'en-US,en;q=0.9',
+          ...(options.headers || {}),
+        },
+        agent: options.agent,
+        timeout: options.timeoutMs ?? 15000,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          const rawBuf = Buffer.concat(chunks);
+          const encoding = String(res.headers['content-encoding'] || '').toLowerCase();
+          let decodedBuf = rawBuf;
+          try {
+            if (encoding === 'gzip') decodedBuf = zlib.gunzipSync(rawBuf);
+            else if (encoding === 'deflate') decodedBuf = zlib.inflateSync(rawBuf);
+            else if (encoding === 'br') decodedBuf = zlib.brotliDecompressSync(rawBuf);
+          } catch {
+            decodedBuf = rawBuf;
+          }
+          const rawSetCookie = res.headers['set-cookie'];
+          const setCookies = Array.isArray(rawSetCookie)
+            ? rawSetCookie
+            : rawSetCookie
+              ? [rawSetCookie]
+              : [];
+          resolve({
+            status: res.statusCode || 502,
+            setCookies,
+            bodyText: decodedBuf.toString('utf8'),
+          });
+        });
+      }
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new Error('Request timed out'));
+    });
+    req.on('error', (err) => {
+      reject(err);
+    });
+
+    if (options.body) {
+      req.write(options.body);
+    }
+    req.end();
+  });
+}
+
+function mergeGgCookies(cookies: Record<string, string>, setCookies: string[]) {
+  for (const entry of setCookies) {
+    const firstPart = entry.split(';')[0];
+    const eqIdx = firstPart.indexOf('=');
+    if (eqIdx > 0) {
+      const key = firstPart.slice(0, eqIdx).trim();
+      const val = firstPart.slice(eqIdx + 1).trim();
+      if (key) {
+        cookies[key] = val;
+      }
+    }
+  }
+}
+
+function serializeGgCookies(cookies: Record<string, string>): string {
+  return Object.entries(cookies)
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ');
+}
+
+function decodeHtmlEntitiesFull(str: string): string {
+  return str
+    .replace(/&quot;/g, '"')
+    .replace(/&#0*39;|&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const code = Number.parseInt(dec, 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : _;
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : _;
+    })
+    .replace(/&amp;/g, '&');
+}
+
+function encodeGgSessionState(session: {
+  email: string;
+  cookies: Record<string, string>;
+  csrf: string;
+  snapshot: string;
+}): string {
+  return Buffer.from(JSON.stringify(session), 'utf8').toString('base64url');
+}
+
+function decodeGgSessionState(token: string): GgSession | null {
+  try {
+    const raw = Buffer.from(token, 'base64url').toString('utf8');
+    const parsed = JSON.parse(raw) as {
+      email?: unknown;
+      cookies?: unknown;
+      csrf?: unknown;
+      snapshot?: unknown;
+    };
+    if (
+      typeof parsed.email !== 'string' ||
+      !isValidEmail(parsed.email) ||
+      typeof parsed.csrf !== 'string' ||
+      !parsed.csrf ||
+      typeof parsed.snapshot !== 'string' ||
+      !parsed.snapshot ||
+      !parsed.cookies ||
+      typeof parsed.cookies !== 'object' ||
+      Array.isArray(parsed.cookies)
+    ) {
+      return null;
+    }
+    const cleanCookies: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed.cookies as Record<string, unknown>)) {
+      if (typeof v === 'string') cleanCookies[k] = v;
+    }
+    return {
+      email: parsed.email,
+      cookies: cleanCookies,
+      csrf: parsed.csrf,
+      snapshot: parsed.snapshot,
+      messages: new Map(),
+      updatedAt: Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function extractGgMessageIds(html: string): string[] {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  const regex = /selectEmail\(\s*['"]?([a-zA-Z0-9_-]+)['"]?\s*\)/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(html)) !== null) {
+    const id = match[1];
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      ids.push(id);
+      if (ids.length >= 25) break;
+    }
+  }
+  return ids;
+}
+
+function parseGgDetailHtml(html: string, id: string): GgEmailItem {
+  const subjectMatch = html.match(
+    /<div[^>]*class=["'][^"']*tm-read-h[^"']*["'][^>]*>[\s\S]*?<h3[^>]*>([\s\S]*?)<\/h3>/i
+  );
+  const subject = subjectMatch?.[1] ? decodeHtmlEntitiesFull(subjectMatch[1]).trim() : 'No Subject';
+
+  const senderMatch = html.match(
+    /<div[^>]*class=["'][^"']*tm-read-meta[^"']*["'][^>]*>[\s\S]*?<span[^>]*>([\s\S]*?)<\/span>/i
+  );
+  const rawSender = senderMatch?.[1] ? decodeHtmlEntitiesFull(senderMatch[1]).trim() : '';
+  const sender = rawSender.replace(/^From:\s*/i, '').trim() || 'Unknown Sender';
+
+  const timeMatch = html.match(
+    /<div[^>]*class=["'][^"']*tm-read-meta[^"']*["'][^>]*>[\s\S]*?<span[^>]*>[\s\S]*?<\/span>[\s\S]*?<span[^>]*>([\s\S]*?)<\/span>/i
+  );
+  const createdAt = timeMatch?.[1] ? decodeHtmlEntitiesFull(timeMatch[1]).trim() : '';
+
+  const srcdocMatch = html.match(
+    /<iframe[^>]*class=["'][^"']*tm-mailframe-doc[^"']*["'][^>]*\bsrcdoc="([^"]*)"/i
+  );
+  const htmlBody = srcdocMatch?.[1] ? decodeHtmlEntitiesFull(srcdocMatch[1]).trim() : '';
+
+  const textMatch = html.match(/<div[^>]*class=["'][^"']*tm-text[^"']*["'][^>]*>([\s\S]*?)<\/div>/i);
+  const rawText = textMatch?.[1] ? decodeHtmlEntitiesFull(textMatch[1]).trim() : '';
+
+  const plainBody = rawText || (htmlBody ? stripTags(htmlBody) : '');
+  const otp =
+    extractOtpServer(`${subject}\n${plainBody}`) ||
+    (htmlBody ? extractOtpServer(`${subject}\n${stripTags(htmlBody)}`) : null);
+  const otpLabel = detectOtpLabelServer(sender, subject, plainBody);
+
+  return {
+    id,
+    sender,
+    subject,
+    text: rawText || plainBody,
+    html: htmlBody,
+    created_at: createdAt,
+    otp,
+    otpLabel,
+  };
+}
 
 interface PriyoSession {
   cookies: Map<string, string>;
@@ -1089,6 +1474,372 @@ export function createApiApp() {
       console.error('Official mail upstream error:', msg);
       res.status(502).json({ error: `Unable to fetch Official mail inbox (${msg})` });
     }
+  });
+
+  // ==================== 7. TEMPMAIL.GG ROUTES (Proxy on Init, Direct on OTP Poll) ====================
+  app.post('/api/r4/gg/init', async (req: Request, res: Response) => {
+    pruneStaleGgSessions();
+    const { proxy } = (req.body || {}) as { proxy?: RawProxyInput };
+    const requestedDomain = TEMPMAIL_GG_DOMAIN;
+
+    let ephemeral: { agent: HttpsProxyAgent<string> | SocksProxyAgent; destroy: () => void } | null = null;
+
+    try {
+      ephemeral = await createEphemeralProxyAgent(proxy);
+      const cookies: Record<string, string> = {};
+
+      // Step 1: Fetch fresh cookies, CSRF token, and initial Livewire snapshot THROUGH PROXY
+      const pageRes = await ggHttpsRequest('/', {
+        method: 'GET',
+        headers: {
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        },
+        agent: ephemeral.agent,
+      });
+      mergeGgCookies(cookies, pageRes.setCookies);
+
+      if (pageRes.status !== 200) {
+        res.status(502).json({ error: `Failed to load Edu.mail via proxy (HTTP ${pageRes.status})` });
+        return;
+      }
+
+      const csrfMatch = pageRes.bodyText.match(/data-csrf=["']([^"']+)["']/);
+      const csrf = csrfMatch?.[1] || '';
+
+      let initSnapshot = '';
+      const snapRegex = /wire:snapshot=["']([^"']+)["']/g;
+      let match: RegExpExecArray | null;
+      while ((match = snapRegex.exec(pageRes.bodyText)) !== null) {
+        const decoded = decodeHtmlEntities(match[1]);
+        try {
+          const parsed = JSON.parse(decoded) as { memo?: { name?: string } };
+          if (parsed?.memo?.name === 'email-generator') {
+            initSnapshot = decoded;
+            break;
+          }
+        } catch {
+          // Ignore malformed snapshot
+        }
+      }
+
+      if (!csrf || !initSnapshot || !Object.keys(cookies).length) {
+        res.status(502).json({ error: 'Could not extract fresh Edu.mail session via proxy' });
+        return;
+      }
+
+      // Step 2: Generate email THROUGH THE SAME PROXY using the fresh cookies
+      const genBody = JSON.stringify({
+        _token: csrf,
+        components: [
+          {
+            snapshot: initSnapshot,
+            updates: { selectedDomain: requestedDomain },
+            calls: [{ path: '', method: 'generateEmail', params: [] }],
+          },
+        ],
+      });
+
+      const genRes = await ggHttpsRequest('/livewire/update', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: '*/*',
+          'x-livewire': '',
+          origin: TEMPMAIL_GG_ORIGIN,
+          referer: `${TEMPMAIL_GG_ORIGIN}/`,
+          Cookie: serializeGgCookies(cookies),
+        },
+        body: genBody,
+        agent: ephemeral.agent,
+      });
+      mergeGgCookies(cookies, genRes.setCookies);
+
+      if (genRes.status !== 200) {
+        res.status(502).json({ error: `Edu.mail generation failed via proxy (HTTP ${genRes.status})` });
+        return;
+      }
+
+      const genData = JSON.parse(genRes.bodyText) as {
+        components?: Array<{
+          snapshot?: string;
+          effects?: {
+            html?: string;
+            dispatches?: Array<{ name?: string; params?: unknown }>;
+          };
+        }>;
+      };
+
+      const comp = genData?.components?.[0];
+      const dispatches = comp?.effects?.dispatches || [];
+      if (dispatches.some((d) => d?.name === 'rate-limit-exceeded')) {
+        res.status(429).json({
+          error: 'Proxy IP reached Edu.mail rate limit (5/5). Try another proxy server/IP.',
+        });
+        return;
+      }
+
+      const nextSnapshot = comp?.snapshot || '';
+      const parsedNext = nextSnapshot
+        ? (JSON.parse(nextSnapshot) as { data?: { email?: string; selectedDomain?: string } })
+        : null;
+      const email = parsedNext?.data?.email || '';
+
+      if (!email || !nextSnapshot) {
+        res.status(502).json({ error: 'Edu.mail did not return a generated email address' });
+        return;
+      }
+
+      const effectHtml = comp?.effects?.html || '';
+      const quotaMatch = effectHtml.match(/Remaining quota\s*<b>([^<]+)<\/b>/i);
+      const quotaRemaining = quotaMatch?.[1]?.trim() || '';
+
+      const sessionId = crypto.randomUUID();
+      const sessionObj: GgSession = {
+        email,
+        cookies,
+        csrf,
+        snapshot: nextSnapshot,
+        messages: new Map(),
+        updatedAt: Date.now(),
+      };
+      ggSessions.set(sessionId, sessionObj);
+
+      const sessionState = encodeGgSessionState({
+        email,
+        cookies,
+        csrf,
+        snapshot: nextSnapshot,
+      });
+
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.json({
+        email,
+        sessionId,
+        sessionState,
+        domain: parsedNext?.data?.selectedDomain || requestedDomain,
+        quotaRemaining,
+        proxyClosed: true,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to generate Edu.mail email via proxy';
+      res.status(502).json({ error: msg });
+    } finally {
+      // Proxy automatically turns off immediately after cookie fetch + email gen
+      ephemeral?.destroy();
+    }
+  });
+
+  app.get('/api/r4/gg/inbox', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId.trim() : '';
+    const rawState = typeof req.query.sessionState === 'string' ? req.query.sessionState.trim() : '';
+    const rawKnown = typeof req.query.knownIds === 'string' ? req.query.knownIds.trim() : '';
+    const knownIds = new Set(
+      rawKnown
+        .split(',')
+        .map((id) => id.trim())
+        .filter((id) => /^[a-zA-Z0-9_-]{1,64}$/.test(id))
+    );
+
+    let session = sessionId && isValidId(sessionId) ? ggSessions.get(sessionId) : undefined;
+    if (!session && rawState) {
+      const restored = decodeGgSessionState(rawState);
+      if (restored) {
+        session = restored;
+        if (sessionId && isValidId(sessionId)) {
+          ggSessions.set(sessionId, session);
+        }
+      }
+    }
+
+    if (!session) {
+      res.status(400).json({ error: 'Edu.mail session expired. Click New Email with proxy.' });
+      return;
+    }
+
+    try {
+      // Poll inbox DIRECTLY WITHOUT PROXY
+      const pollBody = JSON.stringify({
+        _token: session.csrf,
+        components: [
+          {
+            snapshot: session.snapshot,
+            updates: {},
+            calls: [],
+          },
+        ],
+      });
+
+      const pollRes = await ggHttpsRequest('/livewire/update', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: '*/*',
+          'x-livewire': '',
+          origin: TEMPMAIL_GG_ORIGIN,
+          referer: `${TEMPMAIL_GG_ORIGIN}/`,
+          Cookie: serializeGgCookies(session.cookies),
+        },
+        body: pollBody,
+      });
+      mergeGgCookies(session.cookies, pollRes.setCookies);
+
+      if (pollRes.status === 419) {
+        res.status(401).json({ error: 'Edu.mail cookie expired. Click New Email for a fresh cookie.' });
+        return;
+      }
+
+      if (pollRes.status !== 200) {
+        res.status(502).json({ error: 'Failed to poll Edu.mail inbox' });
+        return;
+      }
+
+      const pollData = JSON.parse(pollRes.bodyText) as {
+        components?: Array<{
+          snapshot?: string;
+          effects?: { html?: string };
+        }>;
+      };
+
+      const comp = pollData?.components?.[0];
+      const nextSnap = comp?.snapshot;
+      if (nextSnap) {
+        try {
+          const parsedSnap = JSON.parse(nextSnap) as { data?: { selectedEmailId?: unknown } };
+          if (parsedSnap?.data?.selectedEmailId == null) {
+            session.snapshot = nextSnap;
+          }
+        } catch {
+          // Keep existing list snapshot
+        }
+      }
+      session.updatedAt = Date.now();
+
+      const listHtml = comp?.effects?.html || '';
+      const ids = extractGgMessageIds(listHtml);
+      const emails: GgEmailItem[] = [];
+
+      for (const msgId of ids) {
+        const cached = session.messages.get(msgId);
+        if (cached) {
+          emails.push(cached);
+          continue;
+        }
+        if (knownIds.has(msgId)) {
+          emails.push({
+            id: msgId,
+            sender: 'Unknown Sender',
+            subject: 'Cached Message',
+            text: '',
+            html: '',
+            created_at: '',
+            otp: null,
+            otpLabel: 'OTP Code',
+          });
+          continue;
+        }
+
+        // Fetch full email detail DIRECTLY WITHOUT PROXY
+        const numericId = /^\d+$/.test(msgId) ? Number.parseInt(msgId, 10) : msgId;
+        const detailBody = JSON.stringify({
+          _token: session.csrf,
+          components: [
+            {
+              snapshot: session.snapshot,
+              updates: {},
+              calls: [{ path: '', method: 'selectEmail', params: [numericId] }],
+            },
+          ],
+        });
+
+        const detailRes = await ggHttpsRequest('/livewire/update', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: '*/*',
+            'x-livewire': '',
+            origin: TEMPMAIL_GG_ORIGIN,
+            referer: `${TEMPMAIL_GG_ORIGIN}/`,
+            Cookie: serializeGgCookies(session.cookies),
+          },
+          body: detailBody,
+        });
+        mergeGgCookies(session.cookies, detailRes.setCookies);
+
+        if (detailRes.status === 200) {
+          const detailData = JSON.parse(detailRes.bodyText) as {
+            components?: Array<{ effects?: { html?: string } }>;
+          };
+          const detailHtml = detailData?.components?.[0]?.effects?.html || '';
+          const parsedItem = parseGgDetailHtml(detailHtml, msgId);
+          session.messages.set(msgId, parsedItem);
+          emails.push(parsedItem);
+        }
+      }
+
+      const updatedSessionState = encodeGgSessionState({
+        email: session.email,
+        cookies: session.cookies,
+        csrf: session.csrf,
+        snapshot: session.snapshot,
+      });
+
+      res.json({ emails, sessionState: updatedSessionState });
+    } catch {
+      res.status(502).json({ error: 'Unable to fetch Edu.mail inbox' });
+    }
+  });
+
+  // ==================== 8. CLIENT IP ROUTE ====================
+  app.get('/api/r4/my-ip', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+
+    const normalizeIpCandidate = (raw: string): string => {
+      let cleaned = raw.trim();
+      if (!cleaned) return '';
+      if (cleaned.startsWith('[') && cleaned.includes(']')) {
+        cleaned = cleaned.slice(1, cleaned.indexOf(']'));
+      } else if (/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(cleaned)) {
+        cleaned = cleaned.split(':')[0];
+      }
+      if (cleaned.toLowerCase().startsWith('::ffff:')) {
+        cleaned = cleaned.slice(7);
+      }
+      return net.isIP(cleaned) ? cleaned : '';
+    };
+
+    const headerCandidates: string[] = [];
+    const headerNames = [
+      'x-vercel-forwarded-for',
+      'cf-connecting-ip',
+      'x-real-ip',
+      'x-forwarded-for',
+    ] as const;
+
+    for (const name of headerNames) {
+      const val = req.headers[name];
+      if (typeof val === 'string') {
+        for (const part of val.split(',')) {
+          const normalized = normalizeIpCandidate(part);
+          if (normalized) headerCandidates.push(normalized);
+        }
+      } else if (Array.isArray(val)) {
+        for (const entry of val) {
+          for (const part of entry.split(',')) {
+            const normalized = normalizeIpCandidate(part);
+            if (normalized) headerCandidates.push(normalized);
+          }
+        }
+      }
+    }
+
+    const socketIp = normalizeIpCandidate(req.socket?.remoteAddress || '');
+    if (socketIp) headerCandidates.push(socketIp);
+
+    const publicIp = headerCandidates.find((ip) => !isPrivateOrBlockedIp(ip));
+    const resolvedIp = publicIp || headerCandidates[0] || '';
+
+    res.json({ ip: resolvedIp });
   });
 
   app.use('/api', (_req: Request, res: Response) => {
