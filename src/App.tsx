@@ -120,6 +120,8 @@ export default function App() {
   const [showApiDocs, setShowApiDocs] = useState<boolean>(false);
 
   const detailCacheRef = useRef<Map<string, EmailMessage>>(new Map());
+  const isPollingRef = useRef<boolean>(false);
+  const ggPollFailCountRef = useRef<number>(0);
   const boxRef = useRef<InboxSession | null>(null);
   boxRef.current = box;
   const ggProxyRef = useRef({
@@ -210,7 +212,9 @@ export default function App() {
   const pollInbox = useCallback(async (targetBox?: InboxSession) => {
     const active = targetBox || boxRef.current;
     if (!active) return;
+    if (!targetBox && isPollingRef.current) return;
 
+    isPollingRef.current = true;
     setIsFetching(true);
     try {
       let rawList: RawEmailSummary[] = [];
@@ -259,11 +263,17 @@ export default function App() {
         });
         if (!res.ok) {
           const errJson = (await res.json().catch(() => ({}))) as { error?: string };
-          if (res.status === 400 || res.status === 401 || res.status === 502) {
-            setError(errJson.error || 'Edu.mail inbox error. Click New Email with proxy.');
+          if (res.status === 400 || res.status === 401) {
+            setError(errJson.error || 'Edu.mail session expired. Click New Email with proxy.');
+          } else if (res.status === 502) {
+            ggPollFailCountRef.current += 1;
+            if (ggPollFailCountRef.current >= 3) {
+              setError(errJson.error || 'Edu.mail inbox error. Click New Email with proxy.');
+            }
           }
           throw new Error('Failed to refresh inbox');
         }
+        ggPollFailCountRef.current = 0;
         const data = (await res.json()) as {
           emails?: RawEmailSummary[];
           sessionState?: string;
@@ -392,6 +402,7 @@ export default function App() {
     } catch {
       // Keep UI steady during background polling
     } finally {
+      isPollingRef.current = false;
       setIsFetching(false);
     }
   }, []);
@@ -400,6 +411,7 @@ export default function App() {
     async (targetProvider: MailProvider) => {
       setIsCreatingBox(true);
       setError(null);
+      ggPollFailCountRef.current = 0;
       detailCacheRef.current.clear();
       setMessages([]);
       setSelectedId(null);
@@ -730,20 +742,22 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
+    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col overflow-x-hidden">
       {/* Top Bar */}
       <header className="bg-white border-b border-slate-200">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4 sm:gap-8">
-          <span className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
-            TempMail OTP
-          </span>
+        <div className="max-w-6xl mx-auto px-3 sm:px-6 py-2.5 sm:py-0 sm:h-16 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 sm:gap-8">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-base sm:text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
+              TempMail OTP
+            </span>
+          </div>
 
-          <div className="flex items-center gap-3 shrink-0">
-            <div className="flex items-center p-1 bg-slate-100 rounded-lg border border-slate-200">
+          <div className="flex items-center justify-between sm:justify-end gap-2 sm:gap-3 w-full sm:w-auto">
+            <div className="flex items-center p-1 bg-slate-100 rounded-lg border border-slate-200 shrink-0">
               <button
                 type="button"
                 onClick={() => setAutoPoll(true)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-md transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
                   autoPoll
                     ? 'bg-white text-slate-900 border border-slate-200'
                     : 'text-slate-600 hover:text-slate-900 border border-transparent'
@@ -754,7 +768,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setAutoPoll(false)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-md transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
                   !autoPoll
                     ? 'bg-white text-slate-900 border border-slate-200'
                     : 'text-slate-600 hover:text-slate-900 border border-transparent'
@@ -764,34 +778,36 @@ export default function App() {
               </button>
             </div>
 
-            <button
-              type="button"
-              onClick={() => setShowApiDocs(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Code2 className="w-3.5 h-3.5" />
-              <span>API Docs</span>
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowApiDocs(true)}
+                className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Code2 className="w-3.5 h-3.5" />
+                <span>API Docs</span>
+              </button>
 
-            <button
-              type="button"
-              onClick={() => createNewInbox(provider)}
-              disabled={isCreatingBox}
-              className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-60 rounded-lg transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {isCreatingBox ? 'Generating...' : 'New Email'}
-            </button>
+              <button
+                type="button"
+                onClick={() => createNewInbox(provider)}
+                disabled={isCreatingBox}
+                className="px-3 sm:px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-60 rounded-lg transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {isCreatingBox ? 'Generating...' : 'New Email'}
+              </button>
+            </div>
           </div>
         </div>
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 flex flex-col gap-5">
+      <main className="flex-1 max-w-6xl w-full mx-auto px-3 sm:px-6 py-4 sm:py-6 flex flex-col gap-4 sm:gap-5">
         {/* Address & Provider Strip */}
-        <section className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 flex flex-col gap-4">
+        <section className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-6 flex flex-col gap-3.5 sm:gap-4">
           {/* Provider Switcher */}
-          <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-200">
-            <div className="inline-flex flex-wrap items-center p-1 bg-slate-100 rounded-lg border border-slate-200 gap-1">
+          <div className="flex flex-wrap items-center justify-between gap-2.5 pb-3.5 sm:pb-4 border-b border-slate-200">
+            <div className="w-full sm:w-auto flex flex-wrap items-center p-1 bg-slate-100 rounded-lg border border-slate-200 gap-1">
               {PROVIDERS.map((item) => {
                 const active = provider === item.id;
                 return (
@@ -799,7 +815,7 @@ export default function App() {
                     key={item.id}
                     type="button"
                     onClick={() => setProvider(item.id)}
-                    className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
+                    className={`px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-md transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
                       active
                         ? 'bg-white text-slate-900 border border-slate-200'
                         : 'text-slate-600 hover:text-slate-900 border border-transparent'
@@ -811,7 +827,7 @@ export default function App() {
               })}
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500">
               <span>{autoPoll ? 'Checking every 3s' : 'Auto-refresh paused'}</span>
               <span aria-hidden="true">·</span>
               <span className="tabular-nums">
@@ -834,23 +850,23 @@ export default function App() {
           </div>
 
           {/* Active Email & Actions */}
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3.5 sm:gap-4">
             <div className="min-w-0 flex-1">
               {isCreatingBox ? (
                 <div className="h-8 w-72 max-w-full bg-slate-100 rounded-md animate-pulse" />
               ) : error ? (
-                <div className="flex items-center gap-3">
-                  <p className="text-sm font-medium text-red-600">{error}</p>
+                <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+                  <p className="text-xs sm:text-sm font-medium text-red-600 break-words">{error}</p>
                   <button
                     type="button"
                     onClick={() => createNewInbox(provider)}
-                    className="text-xs font-semibold text-slate-900 underline cursor-pointer"
+                    className="text-xs font-semibold text-slate-900 underline cursor-pointer shrink-0"
                   >
                     Retry
                   </button>
                 </div>
               ) : (
-                <p className="font-mono text-lg sm:text-xl font-semibold text-slate-900 truncate select-all">
+                <p className="font-mono text-base sm:text-xl font-semibold text-slate-900 break-all sm:truncate select-all">
                   {box?.email || '—'}
                 </p>
               )}
@@ -861,7 +877,7 @@ export default function App() {
                 type="button"
                 disabled={!box?.email || isCreatingBox}
                 onClick={() => box?.email && copyText(box.email, 'email')}
-                className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-slate-900 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-lg transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
+                className="inline-flex items-center justify-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2 text-xs sm:text-sm font-medium text-slate-900 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-lg transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 {copiedEmail ? (
                   <>
@@ -881,7 +897,7 @@ export default function App() {
                   type="button"
                   disabled={isCreatingBox}
                   onClick={() => setShowCustomForm((v) => !v)}
-                  className={`inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium border rounded-lg transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
+                  className={`inline-flex items-center justify-center gap-1.5 sm:gap-2 px-3 sm:px-3.5 py-2 text-xs sm:text-sm font-medium border rounded-lg transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
                     showCustomForm
                       ? 'bg-slate-900 text-white border-slate-900'
                       : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
@@ -899,7 +915,7 @@ export default function App() {
                   fetchMyIp();
                   if (box) pollInbox(box);
                 }}
-                className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-50 rounded-lg transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
+                className="inline-flex items-center justify-center gap-1.5 sm:gap-2 px-3 sm:px-3.5 py-2 text-xs sm:text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-50 rounded-lg transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <RefreshCw className={`w-4 h-4 ${isFetching ? 'animate-spin' : ''}`} />
                 <span>Refresh</span>
@@ -1019,7 +1035,7 @@ export default function App() {
                 <select
                   value={customDomain}
                   onChange={(e) => setCustomDomain(e.target.value)}
-                  className="px-3 py-2 text-sm font-mono bg-white border-l border-slate-200 text-slate-900 focus:outline-none cursor-pointer"
+                  className="min-w-0 max-w-[155px] sm:max-w-none truncate px-2.5 sm:px-3 py-2 text-xs sm:text-sm font-mono bg-white border-l border-slate-200 text-slate-900 focus:outline-none cursor-pointer"
                 >
                   {domainOptions.map((d) => (
                     <option key={d} value={d}>
@@ -1041,10 +1057,10 @@ export default function App() {
         </section>
 
         {/* Inbox & Reader Split */}
-        <section className="flex-1 grid grid-cols-1 lg:grid-cols-12 bg-white border border-slate-200 rounded-xl overflow-hidden min-h-[520px]">
+        <section className="flex-1 grid grid-cols-1 lg:grid-cols-12 bg-white border border-slate-200 rounded-xl overflow-hidden min-h-[360px] lg:min-h-[520px]">
           {/* Left Column: Message List */}
           <div className="lg:col-span-5 border-b lg:border-b-0 lg:border-r border-slate-200 flex flex-col">
-            <div className="px-4 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3">
+            <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-3">
               <div className="flex items-center gap-2">
                 <Inbox className="w-4 h-4 text-slate-500" />
                 <h2 className="text-sm font-semibold text-slate-900">Inbox</h2>
@@ -1076,9 +1092,9 @@ export default function App() {
               </div>
             </div>
 
-            <div className="flex-1 overflow-y-auto divide-y divide-slate-200">
+            <div className="flex-1 overflow-y-auto max-h-[260px] lg:max-h-none divide-y divide-slate-200">
               {filteredMessages.length === 0 ? (
-                <div className="h-full min-h-[280px] flex flex-col items-center justify-center px-6 text-center">
+                <div className="h-full min-h-[140px] lg:min-h-[280px] flex flex-col items-center justify-center px-6 py-8 text-center">
                   <Mail className="w-7 h-7 text-slate-300 mb-3" />
                   <p className="text-sm font-medium text-slate-700">
                     {messages.length === 0 ? 'Waiting for incoming messages' : 'No matching messages'}
@@ -1101,7 +1117,7 @@ export default function App() {
                           setSelectedId(msg.id);
                         }
                       }}
-                      className={`px-4 py-3.5 cursor-pointer transition-colors duration-150 ${
+                      className={`px-4 py-3 cursor-pointer transition-colors duration-150 ${
                         isSelected ? 'bg-slate-100' : 'bg-white hover:bg-slate-50'
                       }`}
                     >
@@ -1153,12 +1169,12 @@ export default function App() {
           {/* Right Column: Clean OTP Viewer */}
           <div className="lg:col-span-7 flex flex-col bg-white">
             {!selectedMessage ? (
-              <div className="flex-1 min-h-[320px] flex flex-col items-center justify-center p-6 text-center">
+              <div className="flex-1 min-h-[180px] lg:min-h-[320px] flex flex-col items-center justify-center p-6 text-center">
                 <p className="text-sm text-slate-500">Waiting for OTP</p>
               </div>
             ) : selectedMessage.otp ? (
-              <div className="flex-1 flex flex-col items-center justify-center p-6 sm:p-10 text-center gap-5">
-                <div className="flex items-center gap-2 text-sm font-medium text-slate-600">
+              <div className="flex-1 flex flex-col items-center justify-center p-5 sm:p-10 text-center gap-4 sm:gap-5">
+                <div className="flex flex-wrap items-center justify-center gap-2 text-xs sm:text-sm font-medium text-slate-600">
                   <span>{selectedMessage.otpLabel}</span>
                   <span aria-hidden="true">·</span>
                   <span className="font-mono tabular-nums text-slate-500">
@@ -1166,7 +1182,7 @@ export default function App() {
                   </span>
                 </div>
 
-                <p className="font-mono text-4xl sm:text-5xl font-bold text-slate-900 tabular-nums tracking-widest select-all">
+                <p className="font-mono text-3xl sm:text-5xl font-bold text-slate-900 tabular-nums tracking-widest break-all select-all">
                   {selectedMessage.otp}
                 </p>
 

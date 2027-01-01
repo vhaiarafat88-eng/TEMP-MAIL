@@ -202,8 +202,21 @@ Base URL: ${BASE_URL}
   }
   Response (200): { "email": "abc@${TEMPMAIL_GG_DOMAINS[0]}", "sessionId": "uuid", "sessionState": "...", "proxyClosed": true }
 
-- Fetch Inbox + OTP + Type (Direct without proxy):
-  GET ${BASE_URL}/api/r4/gg/inbox?sessionId={sessionId}&sessionState={sessionState}
+- Fetch Inbox + OTP + Type (Direct first, auto proxy fallback if blocked):
+  POST ${BASE_URL}/api/r4/gg/inbox
+  Body:
+  {
+    "sessionId": "{sessionId}",
+    "sessionState": "{sessionState}",
+    "knownIds": [],
+    "proxy": {
+      "protocol": "socks5",
+      "server": "host",
+      "port": "1080",
+      "username": "user",
+      "password": "pass"
+    }
+  }
   Response (200):
   {
     "emails": [
@@ -218,8 +231,12 @@ Base URL: ${BASE_URL}
         "otpLabel": "Meta Registration OTP"
       }
     ],
-    "sessionState": "..."
+    "sessionState": "...",
+    "usedProxy": false
   }
+
+- Direct-Only Inbox Check (GET, without proxy fallback):
+  GET ${BASE_URL}/api/r4/gg/inbox?sessionId={sessionId}&sessionState={sessionState}
 
 - Error Responses (Problem / Troubleshooting):
   - 429: Proxy IP reached Edu.mail rate limit (5/5). Change/rotate proxy IP and retry /api/r4/gg/init.
@@ -273,7 +290,7 @@ def create_inbox(provider="officialmail", proxy=None):
         return requests.post(f"{BASE}/api/r4/ttm/init", json={}, timeout=15).json()
     return requests.post(f"{BASE}/api/r4/priyo/init", timeout=15).json()
 
-def poll_otp(provider, box, timeout_sec=60):
+def poll_otp(provider, box, timeout_sec=60, proxy=None):
     end = time.time() + timeout_sec
     while time.time() < end:
         if provider == "officialmail":
@@ -282,10 +299,14 @@ def poll_otp(provider, box, timeout_sec=60):
                 if m.get("otp"):
                     return m["otp"], m.get("otpLabel", "OTP Code")
         elif provider == "edumail":
-            data = requests.get(
+            data = requests.post(
                 f"{BASE}/api/r4/gg/inbox",
-                params={"sessionId": box.get("sessionId", ""), "sessionState": box.get("sessionState", "")},
-                timeout=15,
+                json={
+                    "sessionId": box.get("sessionId", ""),
+                    "sessionState": box.get("sessionState", ""),
+                    "proxy": proxy,
+                },
+                timeout=20,
             ).json()
             if data.get("sessionState"):
                 box["sessionState"] = data["sessionState"]
@@ -347,33 +368,33 @@ export default function ApiDocsModal({ isOpen, onClose }: ApiDocsModalProps) {
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-2.5 sm:p-4"
       onClick={onClose}
     >
       <div
-        className="bg-white border border-slate-200 rounded-xl w-full max-w-4xl max-h-[88vh] flex flex-col overflow-hidden"
+        className="bg-white border border-slate-200 rounded-xl w-full max-w-4xl max-h-[92vh] sm:max-h-[88vh] flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-4">
+        <div className="px-3.5 py-3 sm:px-5 sm:py-4 border-b border-slate-200 flex items-center justify-between gap-3">
           <div className="min-w-0">
-            <h2 className="text-base font-bold text-slate-900">API Docs</h2>
-            <p className="font-mono text-xs text-slate-500 truncate">{BASE_URL}</p>
+            <h2 className="text-sm sm:text-base font-bold text-slate-900">API Docs</h2>
+            <p className="font-mono text-[11px] sm:text-xs text-slate-500 truncate">{BASE_URL}</p>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={handleCopyAll}
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors duration-150 whitespace-nowrap cursor-pointer"
+              className="inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-1.5 sm:py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors duration-150 whitespace-nowrap cursor-pointer"
             >
               {copiedAll ? (
                 <>
-                  <Check className="w-4 h-4" />
+                  <Check className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                   <span>Copied All</span>
                 </>
               ) : (
                 <>
-                  <Copy className="w-4 h-4" />
+                  <Copy className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                   <span>Copy All</span>
                 </>
               )}
@@ -383,15 +404,15 @@ export default function ApiDocsModal({ isOpen, onClose }: ApiDocsModalProps) {
               type="button"
               onClick={onClose}
               aria-label="Close API Docs"
-              className="p-2 text-slate-500 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors duration-150 cursor-pointer"
+              className="p-1.5 sm:p-2 text-slate-500 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors duration-150 cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-5 bg-slate-50">
-          <pre className="whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-slate-800 bg-white border border-slate-200 rounded-lg p-4 select-all">
+        <div className="flex-1 overflow-y-auto p-3 sm:p-5 bg-slate-50">
+          <pre className="whitespace-pre-wrap break-words font-mono text-[11px] sm:text-xs leading-relaxed text-slate-800 bg-white border border-slate-200 rounded-lg p-3 sm:p-4 overflow-x-auto select-all">
             {FULL_API_DOCS_TEXT}
           </pre>
         </div>
