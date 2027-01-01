@@ -234,16 +234,33 @@ export default function App() {
         const knownIds = Array.from(detailCacheRef.current.keys())
           .filter((k) => k.startsWith(prefix))
           .map((k) => k.slice(prefix.length));
-        const params = new URLSearchParams();
-        if (active.sessionId) params.set('sessionId', active.sessionId);
-        if (active.sessionState) params.set('sessionState', active.sessionState);
-        if (knownIds.length > 0) params.set('knownIds', knownIds.join(','));
+        const p = ggProxyRef.current;
+        const proxyPayload =
+          p.saved && p.server.trim() && p.port.trim()
+            ? {
+                protocol: p.protocol,
+                server: p.server.trim(),
+                port: p.port.trim(),
+                username: p.username,
+                password: p.password,
+              }
+            : undefined;
 
-        const res = await fetch(`/api/r4/gg/inbox?${params.toString()}`, { cache: 'no-store' });
+        const res = await fetch('/api/r4/gg/inbox', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          cache: 'no-store',
+          body: JSON.stringify({
+            sessionId: active.sessionId || '',
+            sessionState: active.sessionState || '',
+            knownIds,
+            proxy: proxyPayload,
+          }),
+        });
         if (!res.ok) {
-          if (res.status === 400 || res.status === 401) {
-            const errJson = (await res.json().catch(() => ({}))) as { error?: string };
-            setError(errJson.error || 'Edu.mail session expired. Click New Email with proxy.');
+          const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+          if (res.status === 400 || res.status === 401 || res.status === 502) {
+            setError(errJson.error || 'Edu.mail inbox error. Click New Email with proxy.');
           }
           throw new Error('Failed to refresh inbox');
         }
@@ -680,7 +697,7 @@ export default function App() {
   useEffect(() => {
     if (!box || !autoPoll) return;
     const timer = setInterval(() => {
-      pollInbox(box);
+      pollInbox();
     }, 3000);
     return () => clearInterval(timer);
   }, [box, autoPoll, pollInbox]);

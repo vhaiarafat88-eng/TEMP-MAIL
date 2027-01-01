@@ -1629,17 +1629,17 @@ export function createApiApp() {
     }
   });
 
-  app.get('/api/r4/gg/inbox', async (req: Request, res: Response) => {
+  async function handleGgInboxRequest(
+    params: {
+      sessionId: string;
+      rawState: string;
+      knownIds: Set<string>;
+      proxy?: RawProxyInput;
+    },
+    res: Response
+  ) {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-    const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId.trim() : '';
-    const rawState = typeof req.query.sessionState === 'string' ? req.query.sessionState.trim() : '';
-    const rawKnown = typeof req.query.knownIds === 'string' ? req.query.knownIds.trim() : '';
-    const knownIds = new Set(
-      rawKnown
-        .split(',')
-        .map((id) => id.trim())
-        .filter((id) => /^[a-zA-Z0-9_-]{1,64}$/.test(id))
-    );
+    const { sessionId, rawState, knownIds, proxy } = params;
 
     let session = sessionId && isValidId(sessionId) ? ggSessions.get(sessionId) : undefined;
     if (!session && rawState) {
@@ -1657,20 +1657,19 @@ export function createApiApp() {
       return;
     }
 
-    try {
-      // Poll inbox DIRECTLY WITHOUT PROXY
+    const executePoll = async (agent?: https.Agent) => {
       const pollBody = JSON.stringify({
-        _token: session.csrf,
+        _token: session!.csrf,
         components: [
           {
-            snapshot: session.snapshot,
+            snapshot: session!.snapshot,
             updates: {},
             calls: [],
           },
         ],
       });
 
-      const pollRes = await ggHttpsRequest('/livewire/update', {
+      return ggHttpsRequest('/livewire/update', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1678,10 +1677,53 @@ export function createApiApp() {
           'x-livewire': '',
           origin: TEMPMAIL_GG_ORIGIN,
           referer: `${TEMPMAIL_GG_ORIGIN}/`,
-          Cookie: serializeGgCookies(session.cookies),
+          Cookie: serializeGgCookies(session!.cookies),
         },
         body: pollBody,
+        agent,
       });
+    };
+
+    let ephemeral: { agent: HttpsProxyAgent<string> | SocksProxyAgent; destroy: () => void } | null = null;
+
+    try {
+      let activeAgent: https.Agent | undefined;
+      let usedProxy = false;
+      let pollRes: { status: number; setCookies: string[]; bodyText: string } | null = null;
+      let directError: unknown = null;
+
+      // Step 1: Try polling DIRECTLY WITHOUT PROXY first
+      try {
+        pollRes = await executePoll();
+      } catch (err) {
+        directError = err;
+      }
+
+      if (pollRes && pollRes.status === 419) {
+        res.status(401).json({ error: 'Edu.mail cookie expired. Click New Email for a fresh cookie.' });
+        return;
+      }
+
+      // Step 2: If direct polling is blocked (e.g. Cloudflare on Vercel AWS IP) and proxy is provided, fall back to ephemeral proxy
+      const hasProxyConfig =
+        proxy &&
+        typeof proxy === 'object' &&
+        typeof proxy.server === 'string' &&
+        proxy.server.trim().length > 0 &&
+        proxy.port !== undefined &&
+        String(proxy.port).trim().length > 0;
+
+      if ((!pollRes || pollRes.status !== 200) && hasProxyConfig) {
+        ephemeral = await createEphemeralProxyAgent(proxy);
+        activeAgent = ephemeral.agent;
+        usedProxy = true;
+        pollRes = await executePoll(activeAgent);
+      }
+
+      if (!pollRes) {
+        throw directError instanceof Error ? directError : new Error('Unable to fetch Edu.mail inbox');
+      }
+
       mergeGgCookies(session.cookies, pollRes.setCookies);
 
       if (pollRes.status === 419) {
@@ -1690,7 +1732,7 @@ export function createApiApp() {
       }
 
       if (pollRes.status !== 200) {
-        res.status(502).json({ error: 'Failed to poll Edu.mail inbox' });
+        res.status(502).json({ error: `Failed to poll Edu.mail inbox (HTTP ${pollRes.status})` });
         return;
       }
 
@@ -1739,7 +1781,6 @@ export function createApiApp() {
           continue;
         }
 
-        // Fetch full email detail DIRECTLY WITHOUT PROXY
         const numericId = /^\d+$/.test(msgId) ? Number.parseInt(msgId, 10) : msgId;
         const detailBody = JSON.stringify({
           _token: session.csrf,
@@ -1763,6 +1804,7 @@ export function createApiApp() {
             Cookie: serializeGgCookies(session.cookies),
           },
           body: detailBody,
+          agent: activeAgent,
         });
         mergeGgCookies(session.cookies, detailRes.setCookies);
 
@@ -1784,10 +1826,50 @@ export function createApiApp() {
         snapshot: session.snapshot,
       });
 
-      res.json({ emails, sessionState: updatedSessionState });
-    } catch {
-      res.status(502).json({ error: 'Unable to fetch Edu.mail inbox' });
+      res.json({ emails, sessionState: updatedSessionState, usedProxy });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to fetch Edu.mail inbox';
+      res.status(502).json({ error: msg });
+    } finally {
+      ephemeral?.destroy();
     }
+  }
+
+  app.get('/api/r4/gg/inbox', async (req: Request, res: Response) => {
+    const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId.trim() : '';
+    const rawState = typeof req.query.sessionState === 'string' ? req.query.sessionState.trim() : '';
+    const rawKnown = typeof req.query.knownIds === 'string' ? req.query.knownIds.trim() : '';
+    const knownIds = new Set(
+      rawKnown
+        .split(',')
+        .map((id) => id.trim())
+        .filter((id) => /^[a-zA-Z0-9_-]{1,64}$/.test(id))
+    );
+
+    await handleGgInboxRequest({ sessionId, rawState, knownIds }, res);
+  });
+
+  app.post('/api/r4/gg/inbox', async (req: Request, res: Response) => {
+    const body = (req.body || {}) as {
+      sessionId?: unknown;
+      sessionState?: unknown;
+      knownIds?: unknown;
+      proxy?: RawProxyInput;
+    };
+    const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
+    const rawState = typeof body.sessionState === 'string' ? body.sessionState.trim() : '';
+    const rawKnownList = Array.isArray(body.knownIds)
+      ? body.knownIds.filter((v): v is string => typeof v === 'string')
+      : typeof body.knownIds === 'string'
+        ? body.knownIds.split(',')
+        : [];
+    const knownIds = new Set(
+      rawKnownList
+        .map((id) => id.trim())
+        .filter((id) => /^[a-zA-Z0-9_-]{1,64}$/.test(id))
+    );
+
+    await handleGgInboxRequest({ sessionId, rawState, knownIds, proxy: body.proxy }, res);
   });
 
   // ==================== 8. CLIENT IP ROUTE ====================
